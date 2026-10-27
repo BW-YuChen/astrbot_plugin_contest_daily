@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import unicodedata
 
 # 条目与分类表都在 quote_bank.py（纯数据），这里只做逻辑。
 # 对外仍然是 `quotes.CATEGORIES` / `quotes.QUOTES`，别处引用不用改。
@@ -81,6 +82,46 @@ MAX_LIST_ITEMS = 1200
 
 # 内置库（QUOTES）与分类表都在 core/quote_bank.py —— 这里只剩逻辑。
 # 想加句子/改分类：改 quote_bank.py，不要在本文件里再写一份数据。
+
+
+# ============================ 查重 ============================
+
+# 「全局不重复」的口径：**去掉标点、空白、全半角差异后**比正文。
+# 只比字面是不够的 —— 实际遇到的重复都是这种形态：
+#   「秩序，不可破。」 vs 「秩序不可破」
+#   「山不厌高，海不厌深。」在古诗文和三国杀各写了一遍（出处不同，字面相同）
+# 用户 2026-10-27 的要求是「全局的名言不得有重复」，所以口径要按**人眼看是否同一句**来定，
+# 不能按字符串相等来定。
+_PUNCT = set(
+    " \t\r\n\u3000\u00a0"
+    "，。！？；：、（）()【】[]《》〈〉「」『』“”‘’"
+    "\"'`·…⋯—–-~～,.!?;:<>/\\|*_=+"
+)
+
+
+def dedupe_key(text) -> str:
+    """一句话的查重键：NFKC 归一（全角→半角）+ 去掉标点空白 + 转小写。
+
+    同一个键 = 人眼看来是同一句。内置库、自定义（配置与 `data/quotes.json`）都走这个键，
+    所以「全局不重复」是在**整个池子上**成立的，不是各列表各管各的。
+    """
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    return "".join(c for c in s if c not in _PUNCT).lower()
+
+
+def find_duplicate(text, extra=None, blocked=None) -> dict | None:
+    """在**整个库**（内置 + 自定义，含被屏蔽的）里找有没有同一句，返回那一条。
+
+    面板「新增名言」用它给出人话提示（「这句已经在库里了（名家名言）」），
+    而不是闷头加进去让同一句在抽签池里出现两次、被抽中的概率翻倍。
+    """
+    key = dedupe_key(text)
+    if not key:
+        return None
+    for d in items(extra, blocked):
+        if dedupe_key(d["text"]) == key:
+            return d
+    return None
 
 
 # ============================ 工具 ============================
@@ -150,10 +191,24 @@ def items(extra=None, blocked=None, include_blocked: bool = True) -> list:
 
     面板「名言库」用它把每一条都列出来（用户要求「我要看到全部名言」）。
     `include_blocked=False` 时只返回还能抽中的那些 —— 抽取池就是这么取的。
+
+    **全局去重（2026-10-27 用户要求「全局的名言不得有重复」）**：
+    这里是整个库的唯一出口 —— 面板清单、抽取池、`/名言 <词>` 搜索、面板统计全走它 ——
+    所以查重也放在这里做，键是 `dedupe_key(text)`（去标点/空白/全半角差异）。
+    内置库在前，先到先得：用户自定义里若抄了一句内置的（或自己在配置里贴了两遍），
+    重复的那份**不会再进池**，否则同一句会被抽中的概率翻倍，看起来就像抽签坏了。
     """
     came = _norm_blocked(blocked)
-    out = [_decorate(q, "builtin", came) for q in QUOTES]
-    out += [_decorate(q, "custom", came) for q in _norm_extra(extra)]
+    out: list = []
+    seen: set = set()
+    for q, source in [(q, "builtin") for q in QUOTES] + \
+                     [(q, "custom") for q in _norm_extra(extra)]:
+        d = _decorate(q, source, came)
+        key = dedupe_key(d["text"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(d)
     if not include_blocked:
         out = [d for d in out if not d["blocked"]]
     return out

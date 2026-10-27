@@ -2478,17 +2478,22 @@ class ContestDailyPlugin(Star):
             item, err = quote_lib.prepare_custom(text, by)
             if err:
                 return _jresp({"ok": False, "message": err, "quotes": self._panel_quotes()})
-            # 与**整个库**（内置 + 自定义）比一遍：重复的句子留在池里会让它被抽中的概率翻倍
-            key = item["text"].lower()
-            for d in quote_lib.items(self._quote_pool(), self._quote_blocked()):
-                if d["text"].lower() == key:
-                    return _jresp(
-                        {
-                            "ok": False,
-                            "message": f"这句已经在库里了（{quote_lib.cat_label(d['cat'])}），不用再加一遍",
-                            "quotes": self._panel_quotes(),
-                        }
-                    )
+            # 与**整个库**（内置 + 自定义）比一遍：重复的句子留在池里会让它被抽中的概率翻倍。
+            # 1.8.7：改走 quote_lib.find_duplicate，比较口径是「去标点/空白/全半角后是否同一句」——
+            # 原先只比 .lower() 字面，于是「秩序，不可破。」和「秩序不可破」能一起进库。
+            dup = quote_lib.find_duplicate(item["text"], self._quote_pool(), self._quote_blocked())
+            if dup:
+                where = quote_lib.cat_label(dup["cat"])
+                if dup["source"] == "custom":
+                    where = "自定义"
+                tail = "（已被屏蔽，但仍在库里）" if dup["blocked"] else ""
+                return _jresp(
+                    {
+                        "ok": False,
+                        "message": f"这句已经在库里了（{where}）{tail}，不用再加一遍",
+                        "quotes": self._panel_quotes(),
+                    }
+                )
             try:
                 ok, why = await asyncio.to_thread(self.store.add_quote, item["text"], item["by"])
             except Exception as e:  # noqa: BLE001

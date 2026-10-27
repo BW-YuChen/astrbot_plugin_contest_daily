@@ -26,6 +26,19 @@ ALIAS_MAX_LEN = 24
 _lock = threading.Lock()
 
 
+def _quote_key(text: str) -> str:
+    """名言查重键。
+
+    委托给 `quotes.dedupe_key`，让「存的时候」和「读的时候（`quotes.items` 的全局去重）」
+    用同一个口径 —— 否则会出现「加进去了、但列表里看不见」这种没法跟用户解释的怪事。
+    懒导入：store 不依赖 quotes 的加载顺序（bot/ 侧是 `from core.store import Store`，
+    插件侧是 `from .core import store`，两种入口都要能跑）。
+    """
+    from .quotes import dedupe_key
+
+    return dedupe_key(text)
+
+
 def _read_json(path: str, default: Any) -> Any:
     if not os.path.exists(path):
         return default
@@ -537,16 +550,20 @@ class Store:
         调用方（main.py）已经用 `quotes.prepare_custom` 洗过并校验过，这里只做
         「去重 + 上限」这层存储纪律 —— 重复的句子留在池里会让它被抽中的概率翻倍，
         看起来就像抽签坏了。
+
+        去重键统一用 `quotes.dedupe_key`（去标点/空白/全半角差异），与
+        `quotes.items()` 的全局查重口径保持一致：否则「存的时候按字面算不重复、
+        读的时候按归一化算重复」会出现「加进去了但列表里看不见」的怪事。
         """
         text = str(text or "").strip()
         if not text:
             return False, "名言正文不能为空"
         by = str(by or "").strip()
-        key = " ".join(text.split()).lower()
+        key = _quote_key(text)
         with _lock:
             data = self.get_quotes()
             for it in data["custom"]:
-                if " ".join(it["text"].split()).lower() == key:
+                if _quote_key(it["text"]) == key:
                     return False, "这条名言已经在自定义库里了"
             if len(data["custom"]) >= self.MAX_CUSTOM_QUOTES:
                 return False, (
@@ -559,14 +576,14 @@ class Store:
 
     def remove_quote(self, text: str) -> bool:
         """按正文删掉一条自定义名言，返回是否真的删掉了。"""
-        key = " ".join(str(text or "").split()).lower()
+        key = _quote_key(text)
         if not key:
             return False
         with _lock:
             data = self.get_quotes()
             before = len(data["custom"])
             data["custom"] = [
-                it for it in data["custom"] if " ".join(it["text"].split()).lower() != key
+                it for it in data["custom"] if _quote_key(it["text"]) != key
             ]
             if len(data["custom"]) == before:
                 return False
