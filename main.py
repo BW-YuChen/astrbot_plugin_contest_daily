@@ -22,6 +22,9 @@
      与正文之间隔一条 `daily_notice_divider`（默认 ---）；多条之间只换行，
      不加序号、不写「通知：」等任何前缀（用户 2026-10-27 的原话要求）。
      一条都没命中时连分割线也不留。手动 /日报 与定时推送走同一份数据，两边一致。
+     1.8.10：**日期用日历选**（面板第 ⑥ 区，原生 `<input type="date">`）——
+     配置表单里没有日期控件，只能手打 `10.26`，一天之差就会早发或漏发；
+     面板存进同一份 `daily_notices`，值恒为 `YYYY-MM-DD` 或空（空 = 这一端不限）。
 
 指令
   /日报            立即推送一次日报到当前会话（被动回复，永远不受主动消息限制）。
@@ -93,7 +96,7 @@
     * 前端：(await window.AstrBotPluginView.ready()).apiGet/apiPost(...)
     * 后端：__init__ 里 context.register_web_api("/{插件名}/...") 注册，
       handler 就是下面的 page_status / page_push_test / page_remind_test /
-      page_alias / page_reset_sent / page_clear_cache / page_quote
+      page_alias / page_reset_sent / page_clear_cache / page_quote / page_notice
   1.3.0 面板新增两块（用户要求「把赛前提醒也加进去」+「测试要选择推送的群，以免打扰」）：
     * 「目标会话」—— 带复选框的会话列表，可**给每个群绑自定义备注**（群 ID 映射表，
       存 data/group_aliases.json），于是「群 ID」不再是天书，勾选即可；
@@ -107,6 +110,10 @@
     * 「缓存维护」—— 分三行显示 CF 档案 / 牛客档案 / 题库映射各有几条，各配一个
       「清除」按钮；等价指令是 /清缓存 cf|nk|全部|题库。**赛程缓存不在这里**，
       它由抓取层维护，清掉意味着下一次日报要当场重新联网抓一遍。
+  1.8.10 面板再加一块：
+    * 「附加通知」—— 每条通知一行（内容 + **日历选的**开始/结束日期），实时显示
+      「今天这条日报会这样结尾」的预览；保存写回 `daily_notices` 配置，
+      定时推送与手动 /日报 立刻按新数据走。
 
 战绩卡片的头像（1.7.2 定稿：只有「平台头像」一拨，取不到就用首字母块）
   平台头像来源：CF = 大图地址 + 小图地址；牛客 = 平台头像地址（改图片尺寸拿更清晰版）。
@@ -220,6 +227,7 @@ except Exception:  # noqa: BLE001  老版本 AstrBot / 桩测试环境没有这�
     class GreedyStr(str):  # type: ignore[no-redef]
         """兜底占位：老版本 AstrBot 没有 GreedyStr，退化成普通字符串参数。"""
 
+from .core import notices as notices_lib
 from .core import render
 from .core import quotes as quote_lib
 from .core.profile import InvalidInput, ProfileFetcher
@@ -676,6 +684,7 @@ class ContestDailyPlugin(Star):
             (f"/{PLUGIN_NAME}/reset-sent", self.page_reset_sent, ["POST"], "重置今天的推送状态"),
             (f"/{PLUGIN_NAME}/clear-cache", self.page_clear_cache, ["POST"], "清除战绩查询缓存"),
             (f"/{PLUGIN_NAME}/quote", self.page_quote, ["POST"], "名言库管理（增删/屏蔽）"),
+            (f"/{PLUGIN_NAME}/notice", self.page_notice, ["POST"], "日报附加通知（表格编辑）"),
         )
         for route, handler, methods, desc in routes:
             try:
@@ -839,6 +848,10 @@ class ContestDailyPlugin(Star):
         "profile_week_empty",
         "profile_note",
         "daily_quote",
+        # 1.8.8：通知与日报正文之间的分割线（清空 = 不加线）。
+        # ⚠️ 1.8.10 补进来的 —— 1.8.8 只在 schema 里声明了它，忘了加到这个元组，
+        # 于是配置改了也不生效（面板与配置页都显示「已保存」，日报里却永远是 ---）。
+        "daily_notice_divider",
     )
 
     def _templates(self) -> dict:
@@ -957,6 +970,75 @@ class ContestDailyPlugin(Star):
         except Exception:  # noqa: BLE001
             return []
         return raw if isinstance(raw, (list, tuple, str, dict)) else []
+
+    def _notice_divider(self) -> str:
+        """通知与日报正文之间的分割线。
+
+        空串是**有意义**的值（= 不要分割线），所以不能用 `or "---"` 兜底 ——
+        那样用户清空配置后又会冒出一条线。只有「配置里压根没有这个键」（老配置）
+        才回落到默认 `---`。
+        """
+        try:
+            v = self._cfg("daily_notice_divider", "---")
+        except Exception:  # noqa: BLE001
+            return "---"
+        return "---" if v is None else str(v)
+
+    def _panel_notices(self) -> dict:
+        """面板「附加通知」区要的数据（1.8.10）。
+
+        日期在面板上是**日历选出来的**（`<input type="date">`），所以这里把配置里
+        可能残留的手填写法（`10.26` / `2026-10` / 填反了）先规整成 `YYYY-MM-DD`，
+        并把「今天会不会被带上」算好一起返回 —— 面板据此显示徽章与预览，
+        用户不用脑内推演「今天到底在不在范围里」。
+
+        返回体：
+          * `items`    —— 每行 `{text, start, end, state, reversed, bad}`
+          * `today`    —— 服务器（北京时间）认定的今天，面板拿它算状态，避免客户端时区偏移
+          * `showing`  —— 今天这条日报**实际会附上**的那几行（就是渲染用的同一份结果）
+          * `preview`  —— 连同分割线在内的成品片段，直接给用户看
+        """
+        now_ts = int(time.time())
+        raw = self._notices()
+        divider = self._notice_divider()
+        try:
+            items = notices_lib.panel_items(raw, now_ts)
+        except Exception:  # noqa: BLE001 面板读不出来也不能 500
+            items = []
+        try:
+            lines = notices_lib.resolve(raw, now_ts)
+        except Exception:  # noqa: BLE001
+            lines = []
+        return {
+            "items": items,
+            "today": notices_lib.today_of(now_ts).isoformat(),
+            "showing": lines,
+            "divider": divider,
+            "preview": notices_lib.block(lines, divider),
+            "maxLen": notices_lib.MAX_NOTICE_LEN,
+            "maxItems": notices_lib.MAX_ITEMS,
+        }
+
+    def _save_notices(self, items: list) -> str:
+        """把面板整理好的通知写回插件配置；返回错误文案（空串 = 成功）。
+
+        写的是**同一份** `daily_notices`，所以定时推送、手动 `/日报`、配置页看到的
+        是同一批数据，不存在「面板改了但日报没变」。
+        """
+        cfg = self.config
+        try:
+            cfg["daily_notices"] = items  # type: ignore[index]
+        except Exception as e:  # noqa: BLE001
+            return f"写入配置失败：{type(e).__name__}: {e}"
+        save = getattr(cfg, "save_config", None)
+        if not callable(save):
+            # 纯 dict 形态（单元测试桩 / 极老版本）：内存里已经生效，重启会丢
+            return ""
+        try:
+            save()
+        except Exception as e:  # noqa: BLE001
+            return f"配置写盘失败（内存里已生效，重启后会丢）：{type(e).__name__}: {e}"
+        return ""
 
     def _panel_quotes(self) -> dict:
         """面板「名言库」区要的整份数据：**全部**名言（含被屏蔽的）+ 分类摘要。
@@ -2367,6 +2449,8 @@ class ContestDailyPlugin(Star):
                 # 1.6.0 新增：战绩缓存分项条数 + 名言库全量清单
                 "cache": self._cache_stats_safe(),
                 "quotes": self._panel_quotes(),
+                # 1.8.10 新增：附加通知（日期已规整成 YYYY-MM-DD，面板用日历编辑）
+                "notices": self._panel_notices(),
             }
         )
 
@@ -2593,6 +2677,61 @@ class ContestDailyPlugin(Star):
                 "quotes": self._panel_quotes(),
             }
         )
+
+    async def page_notice(self):
+        """POST notice —— 日报附加通知的表格化编辑（1.8.10）。
+
+        body：`{"action": "save", "items": [{"text": ..., "start": "YYYY-MM-DD", "end": ...}, ...]}`
+
+        为什么要走面板而不是配置页：AstrBot 的配置表单**没有日期控件**，`daily_notices`
+        的起止日期只能手打（用户截图里那个 `10.26` 的文本框）。手打一天之差，通知就
+        早发一天或干脆不发，而且很难被发现。所以日期选择器放在插件自己的面板里，
+        选完写回**同一份** `daily_notices` 配置 —— 定时推送、手动手 /日报、配置页
+        看到的都是同一批数据。
+
+        服务端不信任前端：`validate_items()` 会重新解析每一行的日期、拒绝「开始晚于
+        结束」「只填日期没写内容」「超长」这些情况，规整成 `YYYY-MM-DD` 才落盘。
+        """
+        params = await self._params()
+        action = str(params.get("action") or "save").strip().lower()
+        if action not in ("save", "保存", "set"):
+            return _jresp(
+                {
+                    "ok": False,
+                    "message": f"不认识的动作：{action or '(空)'}（目前只支持 save）",
+                    "notices": self._panel_notices(),
+                }
+            )
+
+        items, err = notices_lib.validate_items(params.get("items"), time.time())
+        if err:
+            return _jresp({"ok": False, "message": err, "notices": self._panel_notices()})
+        assert items is not None  # 逻辑上 err 为空时 items 一定存在
+
+        try:
+            why = await asyncio.to_thread(self._save_notices, items)
+        except Exception as e:  # noqa: BLE001
+            return _jresp(
+                {
+                    "ok": False,
+                    "message": f"保存失败：{type(e).__name__}: {e}",
+                    "notices": self._panel_notices(),
+                }
+            )
+        panel = self._panel_notices()
+        if why:
+            return _jresp({"ok": False, "message": why, "notices": panel})
+
+        n = len(items)
+        showing = len(panel["showing"])
+        logger.info(f"[contest_daily] 面板保存附加通知：{n} 条（今天命中 {showing} 条）")
+        if not n:
+            msg = "已清空全部通知 —— 日报末尾不会再附任何内容"
+        else:
+            msg = f"已保存 {n} 条通知"
+            msg += f"，其中 {showing} 条在今天的范围内" if showing else "，但今天一条都不在范围内"
+            msg += "\n下次推送（含手动 /日报）立刻按新配置走。"
+        return _jresp({"ok": True, "message": msg, "notices": panel})
 
     def _find_quote_row(self, qid: str) -> dict | None:
         """按面板 id 回查一条名言（不信前端传来的正文，只认 id）。"""

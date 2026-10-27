@@ -12,6 +12,8 @@
  *   apiPost("reset-sent",  {})                                   把当天「已推送」清零
  *   apiPost("clear-cache", {kind:"cf"|"nk"|"problemset"|"all"})  清战绩查询缓存
  *   apiPost("quote",       {action, id?, text?, by?})            名言库增/删/屏蔽/恢复
+ *   apiPost("notice",      {action:"save", items:[{text,start,end}]})  附加通知整表保存
+ *                                （start/end 是日历选出来的 YYYY-MM-DD，空 = 该端不限）
  *
  * 勾选状态**默认全空**：用户要求「测试要选择推送的群，以免打扰」。
  * 所以没勾任何会话时两个测试按钮是禁用的，绝不会悄悄退化成「全群开推」。
@@ -63,6 +65,16 @@ const els = {
   // 缓存维护
   cacheHint: $("cache-hint"),
   cacheBanner: $("cache-banner"),
+  // 附加通知（1.8.10）
+  notices: $("notices"),
+  noticeHint: $("notice-hint"),
+  noticeBanner: $("notice-banner"),
+  noticePreview: $("notice-preview"),
+  noticePreviewTitle: $("notice-preview-title"),
+  noticeDirty: $("notice-dirty"),
+  btnNoticeAdd: $("btn-notice-add"),
+  btnNoticeReload: $("btn-notice-reload"),
+  btnNoticeSave: $("btn-notice-save"),
 };
 
 /** 面板的本地状态：会话清单、勾选集合、提醒计划、本轮选中的比赛、名言库、缓存 */
@@ -75,6 +87,9 @@ const state = {
   quotes: { items: [], stats: {}, cats: [], truncated: false, enabledCats: [] },
   qFilter: { cat: "", kw: "", onlyBlocked: false },
   cacheStats: {},
+  // 附加通知：serverNotices 是服务器上那份（用来算「改没改」），draft 是正在编辑的
+  notices: { items: [], today: "", divider: "---", preview: "", maxLen: 300, maxItems: 20 },
+  noticeDraft: [],
 };
 
 /** 后端若返回 {status:"ok", data:{...}}，bridge 会自动拆包；这里对两种形态都兼容。 */
@@ -458,6 +473,264 @@ async function doQuoteAdd() {
   }
 }
 
+// ---------------------------------------------------------------- 附加通知（1.8.10）
+//
+// 用户原话：「这个部分的日期请使用专用的日期选择 不要手动填 减少错误」。
+// AstrBot 的配置表单（_conf_schema.json）**没有日期控件** —— 未知类型一律退化成
+// 普通文本框，正是用户截图里那个要手打 `10.26` 的框。所以日期选择器做在这里：
+// 原生 <input type="date">（浏览器自带日历），值恒为 YYYY-MM-DD。
+// 保存写回**同一份** daily_notices 配置，定时推送 / 手动 /日报 读的就是它。
+//
+// 另外两件为了「减少错误」做的事：
+//   * 每条实时标状态（今天范围内 / 还没开始 / 已结束 / 不限时间 / 开始晚于结束），
+//     不用脑内推演「今天到底在不在范围里」；
+//   * 底部「今天这条日报的结尾预览」按当前编辑内容实时算，看到的就是会发出去的。
+
+/** 编辑区每行的状态徽章节点（重建列表时同步刷新，避免用 querySelector 到处找） */
+let noticeTags = [];
+
+function noticeStateOf(row) {
+  const s = String((row && row.start) || "").trim();
+  const e = String((row && row.end) || "").trim();
+  const today = state.notices.today || "";
+  // ISO 日期串（YYYY-MM-DD）直接按字典序比大小就是时间先后，不用建 Date 对象
+  if (s && e && s > e) return { code: "reversed", cls: "denied", label: "开始晚于结束" };
+  if (!s && !e) return { code: "always", cls: "info", label: "不限时间" };
+  if (s && today && today < s) return { code: "future", cls: "skipped", label: "还没开始" };
+  if (e && today && today > e) return { code: "past", cls: "skipped", label: "已结束" };
+  return { code: "in", cls: "sent", label: "今天范围内" };
+}
+
+/** 今天实际会被附上的那几行（口径与 core/notices.resolve 一致：范围内 + 不限时间） */
+function noticeLines(rows) {
+  const out = [];
+  (rows || []).forEach((row) => {
+    const t = String((row && row.text) || "").trim();
+    if (!t) return;
+    const st = noticeStateOf(row);
+    if (st.code !== "in" && st.code !== "always") return;
+    if (out.indexOf(t) < 0) out.push(t); // 同一条重复填了只出一次
+  });
+  return out;
+}
+
+function noticeKey(rows) {
+  return JSON.stringify(
+    (rows || []).map((r) => [
+      String((r && r.text) || "").trim(),
+      String((r && r.start) || ""),
+      String((r && r.end) || ""),
+    ])
+  );
+}
+
+function noticeIsDirty() {
+  return noticeKey(state.noticeDraft) !== noticeKey(state.notices.items);
+}
+
+function updateNoticeDirty() {
+  const dirty = noticeIsDirty();
+  if (els.noticeDirty) els.noticeDirty.textContent = dirty ? "有未保存的修改" : "";
+  if (els.btnNoticeSave) els.btnNoticeSave.disabled = !dirty;
+}
+
+function renderNoticePreview() {
+  const draft = state.noticeDraft;
+  const lines = noticeLines(draft);
+  const today = state.notices.today || "";
+  if (els.noticePreviewTitle) {
+    els.noticePreviewTitle.textContent = today
+      ? `今天（${today}）这条日报的结尾预览`
+      : "今天这条日报的结尾预览";
+  }
+  if (!lines.length) {
+    els.noticePreview.textContent = draft.length
+      ? "（今天一条都不在范围内 —— 日报末尾不会附加任何内容，连分割线也不会出现）"
+      : "（没有通知 —— 日报末尾不会附加任何内容）";
+    return;
+  }
+  const parts = [];
+  if (state.notices.divider) parts.push(state.notices.divider);
+  lines.forEach((t) => parts.push(t));
+  els.noticePreview.textContent = parts.join("\n");
+}
+
+function refreshNoticeTag(i) {
+  const tag = noticeTags[i];
+  if (!tag) return;
+  const st = noticeStateOf(state.noticeDraft[i]);
+  tag.className = "tag " + st.cls;
+  tag.textContent = st.label;
+}
+
+function afterNoticeEdit(i) {
+  refreshNoticeTag(i);
+  renderNoticePreview();
+  updateNoticeDirty();
+}
+
+function noticeRowNode(row, i) {
+  const wrap = el("div", "notice-row");
+  wrap.dataset.i = String(i);
+
+  wrap.appendChild(el("span", "nidx", String(i + 1)));
+
+  const text = el("input", "notice-text");
+  text.type = "text";
+  text.placeholder = "通知内容，如：本周六晚 7 点协会例会，地点 A305。";
+  text.maxLength = state.notices.maxLen || 300;
+  text.value = row.text || "";
+  text.addEventListener("input", () => {
+    state.noticeDraft[i].text = text.value;
+    afterNoticeEdit(i);
+  });
+  wrap.appendChild(text);
+
+  const mkDate = (which, label, val) => {
+    const box = el("label", "ndate-wrap");
+    box.appendChild(el("span", "nd", label));
+    const inp = el("input", "notice-date");
+    inp.type = "date"; // ← 原生日历，这就是「不用手填日期」
+    inp.value = val || "";
+    inp.title = label === "开始" ? "留空 = 不限开始时间" : "留空 = 不限结束时间";
+    inp.addEventListener("change", () => {
+      state.noticeDraft[i][which] = inp.value || "";
+      afterNoticeEdit(i);
+    });
+    box.appendChild(inp);
+    return box;
+  };
+  wrap.appendChild(mkDate("start", "开始", row.start));
+  wrap.appendChild(mkDate("end", "结束", row.end));
+
+  const tag = el("span", "tag");
+  const st = noticeStateOf(row);
+  tag.className = "tag " + st.cls;
+  tag.textContent = st.label;
+  noticeTags[i] = tag;
+  wrap.appendChild(tag);
+
+  const del = el("button", "mini", "删除");
+  del.type = "button";
+  del.addEventListener("click", () => {
+    state.noticeDraft.splice(i, 1);
+    renderNotices();
+  });
+  wrap.appendChild(del);
+
+  return wrap;
+}
+
+function renderNotices() {
+  const draft = state.noticeDraft || [];
+  els.notices.innerHTML = "";
+  noticeTags = [];
+  if (!draft.length) {
+    els.notices.className = "notice-list empty";
+    els.notices.appendChild(
+      el("div", "", "还没有通知。点「加一条」开始填 —— 日期点开日历选，不用手打。")
+    );
+  } else {
+    els.notices.className = "notice-list";
+    draft.forEach((row, i) => els.notices.appendChild(noticeRowNode(row, i)));
+  }
+  const n = draft.length;
+  if (els.noticeHint) els.noticeHint.textContent = n ? `共 ${n} 条` : "暂无";
+  const max = state.notices.maxItems || 20;
+  if (els.btnNoticeAdd) els.btnNoticeAdd.disabled = n >= max;
+  renderNoticePreview();
+  updateNoticeDirty();
+}
+
+/** 服务端返回的整份通知数据接管（拉状态、保存后都用它刷新） */
+function applyNotices(data) {
+  if (!data || typeof data !== "object") return;
+  const items = (data.items || []).map((it) => ({
+    text: String((it && it.text) || ""),
+    start: String((it && it.start) || ""),
+    end: String((it && it.end) || ""),
+    bad: !!(it && it.bad),
+    reversed: !!(it && it.reversed),
+  }));
+  state.notices = {
+    items,
+    today: data.today || "",
+    divider: data.divider === undefined || data.divider === null ? "---" : String(data.divider),
+    preview: data.preview || "",
+    maxLen: data.maxLen || 300,
+    maxItems: data.maxItems || 20,
+  };
+  state.noticeDraft = items.map((it) => ({ text: it.text, start: it.start, end: it.end }));
+  renderNotices();
+
+  // 配置页里手填的奇怪写法：面板已经翻译成日历日期了，但得告诉用户一声，
+  // 否则他会以为「我明明写的 10.26，怎么变成 2026-10-26 了」
+  const bad = items.filter((it) => it.bad);
+  const rev = items.filter((it) => it.reversed);
+  if (bad.length || rev.length) {
+    const why = [];
+    if (bad.length) why.push(`${bad.length} 条日期认不出来（已按「不限」处理）`);
+    if (rev.length) why.push(`${rev.length} 条开始日期晚于结束（已自动对调显示）`);
+    bannerIn(
+      els.noticeBanner,
+      "warn",
+      "配置里的旧写法：" + why.join("；") + "。\n确认日期无误后点「保存通知」，就会固化成日历日期。"
+    );
+  }
+}
+
+function addNoticeRow() {
+  const max = state.notices.maxItems || 20;
+  if (state.noticeDraft.length >= max) {
+    bannerIn(els.noticeBanner, "warn", `最多 ${max} 条通知，请先删掉一些再添加。`);
+    return;
+  }
+  clearBannerIn(els.noticeBanner);
+  state.noticeDraft.push({ text: "", start: "", end: "" });
+  renderNotices();
+  const boxes = els.notices.querySelectorAll ? els.notices.querySelectorAll("input.notice-text") : [];
+  const last = boxes[boxes.length - 1];
+  if (last && typeof last.focus === "function") last.focus();
+}
+
+function reloadNotices() {
+  // 撤销修改：把草稿按服务器上那份重建（脏数据、误删都一并还原）
+  state.noticeDraft = (state.notices.items || []).map((it) => ({
+    text: it.text,
+    start: it.start,
+    end: it.end,
+  }));
+  clearBannerIn(els.noticeBanner);
+  renderNotices();
+}
+
+async function doNoticeSave() {
+  const btn = els.btnNoticeSave;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "保存中…";
+  clearBannerIn(els.noticeBanner);
+  try {
+    const items = state.noticeDraft.map((r) => ({
+      text: r.text,
+      start: r.start || "",
+      end: r.end || "",
+    }));
+    const data = unwrap(await bridge.apiPost("notice", { action: "save", items }));
+    if (data && data.notices) applyNotices(data.notices);
+    if (!data || data.ok === false) {
+      bannerIn(els.noticeBanner, "err", (data && data.message) || "保存没有完成");
+    } else {
+      bannerIn(els.noticeBanner, "ok", data.message || "已保存");
+    }
+  } catch (e) {
+    bannerIn(els.noticeBanner, "err", "保存失败：" + errText(e));
+  } finally {
+    btn.textContent = old;
+    updateNoticeDirty(); // 出错时仍保留「有未保存的修改」，可以改完再存
+  }
+}
+
 // ---------------------------------------------------------------- 缓存维护（1.6.0）
 
 function cacheRow(kind, name, detail, count) {
@@ -619,6 +892,9 @@ async function loadStatus(opts) {
     state.cacheStats = data.cache || {};
     renderCache();
     if (data.quotes) applyQuotes(data.quotes);
+    // 通知只在「没有未保存的修改」时才用服务器的覆盖 —— 否则点一次「刷新状态」
+    // 就把正在编的内容丢了，这种静默丢失比看到旧数据难受得多
+    if (data.notices && !noticeIsDirty()) applyNotices(data.notices);
     if (!o.keepDetail) {
       renderDetail(
         "订阅会话明细",
@@ -766,9 +1042,12 @@ function selectAll(pred) {
     els.plan.textContent = "（不可用）";
     els.quotes.textContent = "（不可用）";
     els.cacheBox.textContent = "（不可用）";
+    els.notices.textContent = "（不可用）";
+    els.noticePreview.textContent = "（不可用）";
     [els.btnPush, els.btnRemind, els.btnReset, els.btnRefresh,
      els.btnAll, els.btnNone, els.btnUnread, els.btnQuoteAdd,
-     els.btnQuoteReset, els.btnOnlyBlocked].forEach((b) => {
+     els.btnQuoteReset, els.btnOnlyBlocked,
+     els.btnNoticeAdd, els.btnNoticeReload, els.btnNoticeSave].forEach((b) => {
       if (b) b.disabled = true;
     });
     return;
@@ -805,6 +1084,10 @@ function selectAll(pred) {
     renderQuotes();
   });
   els.btnQuoteAdd.addEventListener("click", doQuoteAdd);
+  // 附加通知：加一条 / 撤销修改 / 保存（日期在行内用日历选，不在这里批量改）
+  els.btnNoticeAdd.addEventListener("click", addNoticeRow);
+  els.btnNoticeReload.addEventListener("click", reloadNotices);
+  els.btnNoticeSave.addEventListener("click", doNoticeSave);
   [els.quoteNewText, els.quoteNewBy].forEach((box) => {
     box.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -814,5 +1097,6 @@ function selectAll(pred) {
     });
   });
   syncButtons();
+  renderNotices(); // 先渲染一个空壳，loadStatus 拿到数据后会覆盖（没拿到也还能「加一条」）
   await loadStatus();
 })();

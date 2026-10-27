@@ -25,6 +25,15 @@
     也不能因为一个错别字让该说的通知彻底消失。
 
 「今天」的口径与日报一致：**北京时间的自然日**，取渲染那一刻的日期。
+
+关于「日期不要手填」（1.8.10）
+    AstrBot 的配置表单（`_conf_schema.json`）**没有日期控件** —— 未知类型一律退化成
+    普通文本框，正是用户截图里那个要手打 `10.26` 的框。所以日期选择器做在插件自己的
+    面板里（`views/panel` 第 ⑥ 区，原生 `<input type="date">` 日历），选完由
+    `validate_items()` 校验、写回同一份 `daily_notices` 配置：
+      * 面板存进去的值恒为 `YYYY-MM-DD` 或空串（空 = 这一端不限）；
+      * 配置页手填的老写法（`10.26` / `2026-10` / 整月）照样认，打开面板时会先
+        用 `to_input_date()` 翻译成日历能显示的形式，不会看着像「日期丢了」。
 """
 
 from __future__ import annotations
@@ -37,10 +46,131 @@ TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 # 单条通知的软上限：配置里手滑粘进一大段也不会把日报撑爆（超出部分截断加省略号）
 MAX_NOTICE_LEN = 300
 
+# 面板「加一条」的硬上限：再多日报末尾就该改成贴一张图了
+MAX_ITEMS = 20
 
-def _today(now_ts) -> datetime.date:
-    """把时间戳换算成北京时间的日期。"""
+
+def today_of(now_ts) -> datetime.date:
+    """把时间戳换算成北京时间的日期（公开版，面板要用同一个口径算「今天」）。"""
     return datetime.datetime.fromtimestamp(float(now_ts), TZ_CN).date()
+
+
+# 老名字保留（内部到处在用），不额外造第二个实现
+_today = today_of
+
+
+def to_input_date(raw, ref: datetime.date, is_end: bool = False) -> str:
+    """把一个边界日期规整成 `<input type="date">` 认的 `YYYY-MM-DD`。
+
+    面板上的日期是**日历选出来的**，值恒为 `YYYY-MM-DD` 或空串；但老用户配置里
+    可能还躺着 `10.26`、`2026-10`（整月）这类手填值 —— 打开面板时得先把它们
+    翻译成日历能显示的形式，否则输入框会一片空白，看着像「日期丢了」。
+    认不出来 -> 空串（= 这一端不限，和 `parse_bound` 的口径一致）。
+    """
+    d = parse_bound(raw, ref, is_end=is_end)
+    return d.isoformat() if d else ""
+
+
+def entry_state(start, end, today: datetime.date) -> dict:
+    """一条通知相对「今天」的状态，供面板显示徽章、也供预览复算。
+
+    返回 `{"state": ..., "lo": date|None, "hi": date|None, "reversed": bool, "bad": bool}`，
+    `state` 取值：
+      * `in`     —— 今天在范围内（日报会带上它）
+      * `always` —— 两头都留空，不限时间（天天带）
+      * `future` —— 还没开始
+      * `past`   —— 已经结束
+      * `bad`    —— 日期填了但认不出来（渲染时按「这一端不限」兜底，面板要标红提醒）
+    填反了（开始晚于结束）会按对调理解并置 `reversed` —— 和 `resolve()` 完全同口径。
+    """
+    lo_raw = str(start or "").strip()
+    hi_raw = str(end or "").strip()
+    lo = parse_bound(lo_raw, today, is_end=False)
+    hi = parse_bound(hi_raw, today, is_end=True)
+    bad = bool((lo_raw and lo is None) or (hi_raw and hi is None))
+    reversed_ = bool(lo and hi and lo > hi)
+    if reversed_:
+        lo, hi = hi, lo
+    if bad:
+        state = "bad"
+    elif not lo and not hi:
+        state = "always"
+    elif lo and today < lo:
+        state = "future"
+    elif hi and today > hi:
+        state = "past"
+    else:
+        state = "in"
+    return {"state": state, "lo": lo, "hi": hi, "reversed": reversed_, "bad": bad}
+
+
+def panel_items(raw, now_ts) -> list[dict]:
+    """把配置里的通知整理成面板能直接渲染的行。
+
+    每行：`{text, start, end, state, reversed, bad}`，`start` / `end` 都是
+    `YYYY-MM-DD` 或空串 —— 日历控件拿它当 `value`，用户看到的日期就是实际生效的日期。
+    """
+    today = today_of(now_ts)
+    out: list[dict] = []
+    for text, start, end in _iter_entries(raw):
+        st = entry_state(start, end, today)
+        out.append(
+            {
+                # 面板里展示的是**清洗后**的正文（单行、去首尾空白），让人看到实际发出去的样子
+                "text": _clean(text),
+                "start": st["lo"].isoformat() if st["lo"] else "",
+                "end": st["hi"].isoformat() if st["hi"] else "",
+                "state": st["state"],
+                "reversed": st["reversed"],
+                "bad": st["bad"],
+            }
+        )
+    return out
+
+
+def validate_items(items, now_ts) -> tuple[list | None, str]:
+    """面板点「保存」时的校验，返回 `(清洗后的条目, 错误文案)`；出错时条目为 None。
+
+    为什么要这么严：面板存下去的就是日报实际要用的数据，**错一天就是早发一天 /
+    晚发一天**，比在群里被问「怎么没看到通知」更难发现。所以这里不肯自动纠正，
+    宁可拒掉让用户看一眼日期 —— 唯一例外是整行都空着的（当成「多加了一行」直接丢掉）。
+    """
+    today = today_of(now_ts)
+    if not isinstance(items, (list, tuple)):
+        return None, "通知列表格式不对（应当是一组「内容 + 起止日期」）"
+    if len(items) > MAX_ITEMS:
+        return None, f"最多只能有 {MAX_ITEMS} 条通知，请先删掉一些"
+    out: list[dict] = []
+    for i, it in enumerate(items, 1):
+        if not isinstance(it, dict):
+            return None, f"第 {i} 条格式不对"
+        raw_text = str(it.get("text") or "")
+        start_raw = str(it.get("start") or "").strip()
+        end_raw = str(it.get("end") or "").strip()
+        if not raw_text.strip():
+            if start_raw or end_raw:
+                return None, f"第 {i} 条只选了日期、没写通知内容"
+            continue  # 整行空着 = 多加的一行，忽略掉
+        if len(raw_text) > MAX_NOTICE_LEN:
+            return None, f"第 {i} 条有 {len(raw_text)} 字，超过 {MAX_NOTICE_LEN} 字上限"
+        lo = parse_bound(start_raw, today, is_end=False)
+        hi = parse_bound(end_raw, today, is_end=True)
+        if start_raw and lo is None:
+            return None, f"第 {i} 条的开始日期「{start_raw}」认不出来"
+        if end_raw and hi is None:
+            return None, f"第 {i} 条的结束日期「{end_raw}」认不出来"
+        if lo and hi and lo > hi:
+            return None, f"第 {i} 条的开始日期（{lo:%Y-%m-%d}）晚于结束日期（{hi:%Y-%m-%d}）"
+        out.append(
+            {
+                # 带上模板键，AstrBot 配置页的「表格」编辑器才不会把这行当成脏数据
+                "__template_key": "notice",
+                "text": _clean(raw_text),
+                "start": lo.isoformat() if lo else "",
+                "end": hi.isoformat() if hi else "",
+            }
+        )
+    return out, ""
 
 
 def _parts(raw) -> list[int]:

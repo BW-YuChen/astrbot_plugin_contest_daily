@@ -270,9 +270,101 @@
       .qtext { flex: 1 1 260px; }
       .qby { color: var(--muted); font-size: 12.5px; }
 
+      /* ---------- 附加通知（日期用日历选） ---------- */
+      .notice-list { margin-bottom: 4px; }
+
+      .notice-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        padding: 8px 0;
+        border-bottom: 1px dashed var(--border);
+      }
+
+      .notice-row:last-child { border-bottom: none; }
+      .notice-row.off { opacity: .55; }
+
+      .notice-row .nidx {
+        color: var(--muted);
+        font-size: 12px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        flex: none;
+        width: 16px;
+      }
+
+      input.notice-text {
+        font: inherit;
+        font-size: 13px;
+        padding: 5px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--field);
+        color: var(--text);
+        flex: 1 1 240px;
+        min-width: 0;
+      }
+
+      /* 原生日历控件：AstrBot 配置表单没有日期控件，这是「不用手填日期」的关键 */
+      input.notice-date {
+        font: inherit;
+        font-size: 12.5px;
+        padding: 4px 6px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--field);
+        color: var(--text);
+        width: 136px;
+        flex: none;
+        color-scheme: light;
+        cursor: pointer;
+      }
+
+      [data-theme="dark"] input.notice-date { color-scheme: dark; }
+
+      input.notice-text:focus, input.notice-date:focus { outline: 1px solid var(--primary); }
+
+      .ndate-wrap { display: flex; align-items: center; gap: 5px; min-width: 0; }
+      .ndate-wrap .nd {
+        color: var(--muted);
+        font-size: 11.5px;
+        flex: none;
+        width: 24px;
+        text-align: right;
+      }
+
+      /* 窄屏（Dashboard 侧栏展开、或窗口拉窄）：把「开始/结束」两个字收起来，
+         日期本身 + 悬浮提示已经够表意，省下的宽度留给内容和删除按钮，别让按钮掉行 */
+      @media (max-width: 880px) {
+        .ndate-wrap .nd { display: none; }
+        input.notice-date { width: 116px; font-size: 12px; padding: 4px 4px; }
+        input.notice-text { flex: 1 1 150px; }
+      }
+
+      .npreview {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px dashed var(--border);
+      }
+
+      pre.preview {
+        margin: 6px 0 0;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--skip-bg);
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.65;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 220px;
+        overflow-y: auto;
+      }
+
       /* ---------- 缓存维护 ---------- */
       ul.cache { list-style: none; margin: 0; padding: 0; }
-
       ul.cache li {
         display: flex;
         align-items: center;
@@ -294,8 +386,8 @@
     <div class="sub">
       「定时日报 / 赛前提醒」走的是平台<b>主动消息</b>权限。下面可以<b>只挑几个会话</b>
       立刻试一条日报或提醒，一眼看出哪个群还没配好，不必等到点、也不会惊动所有群。<br />
-      另外还有 <b>④ 名言库</b>（逐条看全部名言、屏蔽或新增）和 <b>⑤ 缓存维护</b>（一键清掉
-      /cf、/nk 的查询缓存）。
+      另外还有 <b>④ 名言库</b>（逐条看全部名言、屏蔽或新增）、<b>⑤ 缓存维护</b>（一键清掉
+      /cf、/nk 的查询缓存）和 <b>⑥ 附加通知</b>（<b>日期用日历选</b>，附在日报末尾）。
     </div>
 
     <div class="cards">
@@ -380,6 +472,29 @@
     </div>
 
     <div class="panel">
+      <h2>⑥ 附加通知 <span class="label" id="notice-hint"></span></h2>
+      <div class="hint">
+        接在日报<b>最末尾</b>，用一条分割线隔开，多条逐行 —— <b>不写「通知：」、不加序号符号</b>。
+        <b>日期点右边日历选，不用手填</b>（手打一天之差，通知就早发一天或干脆不发）；
+        某一端<b>留空 = 这一端不限</b>，两头都空 = 天天带。一条都不在范围内时，连分割线也不会留下。<br />
+        保存后写回同一份 <b>daily_notices</b> 配置，定时推送与手动 <b>/日报</b> 立刻按它走。
+        在配置页手填过的老写法（<code>10.26</code>、<code>2026-11</code>）会被自动翻译成日历日期，不会丢。
+      </div>
+      <div class="toolbar">
+        <button class="mini" id="btn-notice-add">加一条</button>
+        <button class="mini" id="btn-notice-reload">撤销修改</button>
+        <button class="mini primary" id="btn-notice-save">保存通知</button>
+        <span class="label" id="notice-dirty"></span>
+      </div>
+      <div id="notices" class="notice-list empty">正在读取…</div>
+      <div class="banner" id="notice-banner"></div>
+      <div class="npreview">
+        <div class="label" id="notice-preview-title">今天这条日报的结尾预览</div>
+        <pre id="notice-preview" class="preview"></pre>
+      </div>
+    </div>
+
+    <div class="panel">
       <h2 id="sessions-title">订阅会话明细</h2>
       <div id="sessions" class="empty">正在读取…</div>
     </div>
@@ -390,6 +505,7 @@
       群 ID 与备注的映射表存在 <b>data/group_aliases.json</b>，退订重订阅不会丢；
       在群里也能改：<b>/群备注 &lt;群号片段&gt; &lt;备注&gt;</b>。<br />
       名言库的屏蔽名单与自定义句子存在 <b>data/quotes.json</b>；
+      附加通知存在插件配置 <b>daily_notices</b>（⑥ 区保存时自动写回，不用再去配置页手填日期）。<br />
       面板打不开时还能用 <b>/名言 库</b>（看全库概要）与 <b>/清缓存 cf|nk</b>。<br />
       面板打不开时（老版本 AstrBot 没有可视化视图），在群里 @机器人 发 <b>/推送测试</b>、
       <b>/提醒测试</b> 同样能用，后面跟上备注关键词还能只发某一个群。
