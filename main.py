@@ -17,6 +17,11 @@
         群成员 @机器人 发指令（被动回复）一直不受影响。
   4. 用户战绩查询：/cf <handle>、/nk <uid>（结果渲染成战绩卡片图，
      配色按平台 Rating 段位色；渲染失败或关闭开关时回退纯文本模板）
+  5. 日报附加通知（1.8.8）：配置项 `daily_notices` 是一张表（通知内容 + 开始/结束日期），
+     日报推送那一刻的日期落在范围内就自动附上。位置固定是**整条日报最后**，
+     与正文之间隔一条 `daily_notice_divider`（默认 ---）；多条之间只换行，
+     不加序号、不写「通知：」等任何前缀（用户 2026-10-27 的原话要求）。
+     一条都没命中时连分割线也不留。手动 /日报 与定时推送走同一份数据，两边一致。
 
 指令
   /日报            立即推送一次日报到当前会话（被动回复，永远不受主动消息限制）。
@@ -941,6 +946,20 @@ class ContestDailyPlugin(Star):
             "quote_source": self._quote_with_source(),
             "quote_fixed_daily": not random_each,
         }
+
+    def _notices(self) -> list:
+        """日报附加通知的**原始配置**（1.8.8）。
+
+        这里故意不筛、不过滤，原样交给 `render.render_daily(notices=...)` ——
+        因为「哪几条该出现」取决于**渲染那一刻的日期**，而筛选逻辑只放在
+        `core/notices.py` 一处，手动 `/日报` 与定时推送才不会跑出两种结果。
+        配置写坏了也不能让日报发不出去，所以任何异常都退化成「没有通知」。
+        """
+        try:
+            raw = self._cfg("daily_notices", [])
+        except Exception:  # noqa: BLE001
+            return []
+        return raw if isinstance(raw, (list, tuple, str, dict)) else []
 
     def _panel_quotes(self) -> dict:
         """面板「名言库」区要的整份数据：**全部**名言（含被屏蔽的）+ 分类摘要。
@@ -2013,6 +2032,7 @@ class ContestDailyPlugin(Star):
             # 正文为空一律走 daily_empty；正在进行的场次照常列出并标 running_tag。
             # 定时推送、`/推送测试`、面板「推送测试」都走这里（后者就是在验真实推送效果）。
             manual=False,
+            notices=self._notices(),
             **self._quote_opts(),
         )
         sent = 0
@@ -2744,6 +2764,7 @@ class ContestDailyPlugin(Star):
             # 手动查询口径（1.8.5）：用户主动 @ 问的，才敢答「今日比赛已经全部结束啦」
             # （前提是今天开赛的场次都在缓存里、且都已经结束）；有进行中的照常标出来。
             manual=True,
+            notices=self._notices(),
             **self._quote_opts(),
         )
         yield event.plain_result(text)

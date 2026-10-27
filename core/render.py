@@ -119,6 +119,11 @@ try:  # 插件包内导入
 except ImportError:  # 单独 import 这个文件（无包上下文）时的兜底
     import quotes as _quotes  # type: ignore[no-redef]
 
+try:  # 插件包内导入
+    from . import notices as _notices
+except ImportError:  # 单独 import 这个文件（无包上下文）时的兜底
+    import notices as _notices  # type: ignore[no-redef]
+
 TZ_CN = timezone(timedelta(hours=8))
 
 PLATFORM_EMOJI = {"cf": "🔵", "nowcoder": "🟠", "atcoder": "🟣", "luogu": "🟢"}
@@ -164,6 +169,10 @@ DEFAULT_TEMPLATES = {
     # 日报名言彩蛋（1.4.0）：默认追加在日报最末尾，形如 〖AC 一时爽，一直 AC 一直爽〗
     # 留空 = 整块不显示；想换位置就把 {quote} 直接写进 daily_title / daily_empty / daily_section
     "daily_quote": "〖{quote}〗",
+    # 日报附加通知的分割线（1.8.8）：通知接在**整条日报最后**，与正文隔一条线。
+    # 留空 = 不加线，通知直接接在最后一行后面（清空这个键是**有意义**的，
+    # 所以它登记在 EMPTY_MEANINGFUL 里，不会被「留空即用默认」的规则吃掉）
+    "daily_notice_divider": "---",
     # ---- /赛程 指令（未来 N 天列表）----
     "upcoming_title": "📅 未来 {days} 天 · 共 {count} 场",
     "upcoming_item": "{short_date} {time} {weekday}  {emoji} {title}  {duration}\n🔗{url}",
@@ -200,6 +209,7 @@ EMPTY_MEANINGFUL = {
     "profile_note",
     "upcoming_capped_note",
     "upcoming_fetch_time",
+    "daily_notice_divider",
 }
 
 # 全部标准占位符名。模板里写这些名字（任意大小写）时原样保留，不做别名转换。
@@ -721,6 +731,7 @@ def render_daily(
     quote_blocked: list | None = None,
     quote_source: bool = True,
     quote_fixed_daily: bool = True,
+    notices: list | None = None,
     manual: bool = False,
 ) -> str:
     """每日日报。按平台分组，**没有比赛的平台不显示**。
@@ -878,7 +889,24 @@ def render_daily(
                 **qk,
             )
 
-    return _append_quote(out, t, qk, now_ts)
+    return _append_notices(_append_quote(out, t, qk, now_ts), t, notices, now_ts)
+
+
+def _append_notices(out: str, t: dict, notices, now_ts: int) -> str:
+    """把「附加通知」接在**整条日报的最末尾**（1.8.8）。
+
+    用户 2026-10-27：「正常日报后用 `---` 分割线隔开可附送通知，通知按表格形式可填写
+    通知内容和时间范围，在范围内的日报推送时自动附加通知，多条通知间换行，
+    **不附加其他任何格式**，也不要写『通知：』等字样。」
+      * 所以这里只做两件事：按日期筛、按行拼 —— 不加前缀、不加符号、不加序号；
+      * 分割线取 `daily_notice_divider`（默认 `---`），清空 = 不加线；
+      * 一条通知都没命中时**整体返回原样**（连分割线都不留），
+        否则日报末尾会吊着一条孤零零的 `---`，比不加还难看。
+    手动 `/日报` 与定时推送走同一条路径、同一份模板，两边看到的通知完全一致。
+    """
+    lines = _notices.resolve(notices, now_ts)
+    block = _notices.block(lines, t.get("daily_notice_divider", "---"))
+    return out + block if block else out
 
 
 def _tomorrow_block(t: dict, contests: list[dict], now_ts: int, qk: dict) -> str:
