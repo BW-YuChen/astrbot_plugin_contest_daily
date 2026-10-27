@@ -496,7 +496,7 @@ class Store:
     #
     # 用户要求：「名言库支持可视化管理，我要看到全部名言」。
     #
-    # 内置的 591 条写在 core/quote_bank.py 里（代码的一部分，升级插件就会覆盖），所以
+    # 内置的 432 条写在 core/quote_bank.py 里（代码的一部分，升级插件就会覆盖），所以
     # 「管理」不能靠改内置库，而是把用户的意志单独落一份：
     #   custom  面板里自己加的句子（与配置项 daily_quote_extra 合成同一个抽取池）
     #   blocked 屏蔽名单 —— 里面存的是 quotes.quote_id(正文)（`builtin:<sha1前10>`），
