@@ -109,13 +109,43 @@
     "description": "日报中「单场比赛」的模板",
     "type": "text",
     "default": "⏰{time} {title}\n🔗{url}",
-    "hint": "占位符：{time} 开赛时间(22:35) / {title} 比赛名称 / {url} 链接 / {date} 日期 / {when} 今日·明日·周六 / {weekday} 周几 / {platform} 平台名 / {duration} 时长 / {minutes} 时长(分钟)。默认在比赛名下一行附 🔗链接（改这里的换行即可调整排版）；若某场比赛没有链接，那一行会自动消失，不会留下光秃秃的 🔗。"
+    "hint": "占位符：{time} 开赛时间(22:35) / {title} 比赛名称 / {url} 链接 / {date} 日期 / {when} 今日·明日·周六 / {weekday} 周几 / {platform} 平台名 / {duration} 时长 / {minutes} 时长(分钟) / {end_time} 结束时间(01:05，1.8.0) / {running} 进行中标记（1.8.0，正在打的比赛才非空）。默认在比赛名下一行附 🔗链接（改这里的换行即可调整排版）；若某场比赛没有链接，那一行会自动消失，不会留下光秃秃的 🔗。正在进行的比赛会自动补一行「>正在进行中<」（改下面的 running_tag 可换文案，留空则不标；把 {running} 写进这个模板就能自己决定标在哪一行）。"
   },
   "daily_empty": {
     "description": "当天完全没有比赛时的提示语",
     "type": "text",
     "default": "今日没有Codeforces与牛客的竞赛，但依旧要坚持学习哦(*^-^)ﾉ🎉",
     "hint": "当天 Codeforces 和牛客都没有比赛时，日报只输出「标题 + 这段话」。"
+  },
+  "daily_empty_done": {
+    "description": "当天比赛「已经全部结束」时的提示语（1.8.0）",
+    "type": "text",
+    "default": "今日比赛已经全部结束啦，明天继续加油哦(*^-^)ﾉ🎉",
+    "hint": "1.8.0 起，日报正文只列**还没结束**的比赛：某场比赛到点（开赛时间 + 时长）后就会自动从日报里消失，不用重新抓赛程。等当天所有比赛都比完，日报正文就换成这句话（后面照常接「明日赛事」）。和上面那条的区别：这条是「本来有比赛、但都比完了」，上面那条是「今天压根没有比赛」。⚠️ 1.8.5：①「今天有没有比赛」**只按开赛时刻归属**：昨晚 22:35 开、今天凌晨结束的 CF 场属于**昨天**，今天正文为空时说上面那句 daily_empty，不会误报这句；②这句话**只对 `/日报` 手动查询生效** —— 定时推送 / 推送测试一律不说「已全部结束」（主动消息不替群里宣布今天到此为止），正文为空统一走 daily_empty。留空 = 回到老样子（都用上面那句 daily_empty）。"
+  },
+  "running_tag": {
+    "description": "「正在进行中」的标记文案（1.8.0）",
+    "type": "text",
+    "default": ">正在进行中<",
+    "hint": "默认 >正在进行中<。正在进行的比赛（已开赛、还没到结束时间）会在条目后面自动补一行这个标记，日报和 /赛程 都生效——跨天的 CF 场次（22:35 开、次日凌晨结束）也算得准。留空 = 不标记任何东西。想把标记放到条目内部，就把 {running} 写进 daily_item / upcoming_item，插件不会重复补。"
+  },
+  "daily_tomorrow_section": {
+    "description": "日报里「明日赛事」区块的模板（1.8.0；1.8.2 起默认关闭）",
+    "type": "text",
+    "default": "",
+    "hint": "**默认关闭**：如果你已经在「未来 N 天」（daily_upcoming_section）里配了自己的未来赛程，这块会和它重复 —— 这就是 1.8.2 把它改成默认关的原因。想要单独的「明日赛事」块就填「— 明日赛事 —\\n{items}」。占位符同 daily_section：{items} 条目 / {count} 场次。⚠️ 必须保留 {items}。明天没有比赛时默认什么都不显示；想说一句就填下面的 daily_tomorrow_empty。注意：这里关掉后，「未来 N 天」区块会自动改回从明天起算（原来为了不重复是从后天起算）。"
+  },
+  "daily_tomorrow_item": {
+    "description": "「明日赛事」单条模板（1.8.0）",
+    "type": "text",
+    "default": "⏰{time} {emoji} {title} {duration}\n🔗{url}",
+    "hint": "占位符：{time} 开赛时间 / {emoji} 平台图标 / {title} 比赛名称 / {duration} 时长 / {url} 链接 / {date} {weekday} {when} / {platform} 平台名。默认在下一行附 🔗链接（没有链接时该行自动消失）。"
+  },
+  "daily_tomorrow_empty": {
+    "description": "（可选）明天没有比赛时说的话",
+    "type": "text",
+    "default": "",
+    "hint": "留空 = 不显示（默认）。填了就替换整个「明日赛事」区块，例如：— 明日赛事 —\\n明天暂无比赛，安心补题～"
   },
   "daily_upcoming_section": {
     "description": "（可选）日报末尾追加「未来 N 天」区块模板",
@@ -144,8 +174,8 @@
   "daily_quote_cats": {
     "description": "名言彩蛋：启用哪些分类",
     "type": "list",
-    "default": ["classic", "meme", "cheer"],
-    "hint": "可选：classic 名家名言（Knuth / Dijkstra / 古诗文，22 条）、meme 圈内梗（20 条）、cheer 竞赛鸡汤（20 条）。删掉某个就是不用它，例如只留 [\"cheer\"] 就只推鸡汤。填错/写了个不存在的分类时会自动回退成「三类全开」，不会让日报少一块。自己加的自定义名言不受这个开关限制（它总是参与抽取）；不想让某一句出现，去面板「名言库」把它屏蔽或删掉。"
+    "default": ["classic", "meme", "cheer", "sgs", "genshin", "starrail", "zzz", "arknights", "endfield"],
+    "hint": "内置库共 591 条，分 9 类：classic 名家名言（中外哲学 / 科学 / 工程 / 古诗文，271 条）、meme 圈内梗（算竞圈、OI 圈的顺口溜与自嘲，68 条）、cheer 竞赛鸡汤（42 条）、sgs 三国杀（43 条）、genshin 原神（43 条）、starrail 星铁（38 条）、zzz 绝区零（35 条）、arknights 明日方舟（34 条）、endfield 终末地（17 条）。**游戏台词按作品单独分类**，可以只关掉某一部作品。删掉某个就是不用它，例如只留 [\"cheer\"] 就只推鸡汤。填错/写了个不存在的分类时会自动回退成「全部启用」，不会让日报少一块。⚠️ 从 1.8.5 及更早升级上来、这里还是旧默认 [\"classic\",\"meme\",\"cheer\"] 的，会被当作「没改过」自动跟进成 9 类全开；真要只要那三类，请只保留其中一项（少一项就不再视为旧默认）。自己加的自定义名言不受这个开关限制（它总是参与抽取）；不想让某一句出现，去面板「名言库」把它屏蔽或删掉。"
   },
   "daily_quote_extra": {
     "description": "名言彩蛋：自定义名言（会与内置库一起抽）",
@@ -194,6 +224,12 @@
     "type": "text",
     "default": "\n\nℹ️ 最多只能查看 {max_days} 天内的赛程，已按 {days} 天显示",
     "hint": "占位符：{days} 实际使用天数 / {max_days} 允许的最大天数（默认 7）/ {limit} 一次最多列几场。开头的换行即空行，整项留空 = 不显示这句提示。"
+  },
+  "upcoming_fetch_time": {
+    "description": "/赛程 指令：回复末尾的「数据获取时间」",
+    "type": "text",
+    "default": "☁️💡🎈数据获取时间：{fetched_at}（{fetched_ago}）",
+    "hint": "占位符：{fetched_at} 上一次抓到赛程的时刻（如 22:00；不是今天就带日期 10-15 13:28）/ {fetched_ago} 距今多久（刚刚 / 11 分钟前 / 1 小时 20 分钟前）/ {interval_minutes} 后台抓取周期（默认 30）/ {days} {count} {limit} 同标题。赛程由后台每隔「抓取间隔」分钟自动刷新，所以这个时间一般不会超过半小时；某次抓取失败时缓存不覆盖，时间就停在上一次成功那次。整项留空 = 不显示这行；老缓存里读不到时间时也不显示（不会出现 --:-- 这种空值）。"
   },
   "profile_week_days": {
     "description": "战绩查询：统计「本周战绩」的天数",

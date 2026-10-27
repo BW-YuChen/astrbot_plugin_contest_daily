@@ -19,15 +19,20 @@
      配色按平台 Rating 段位色；渲染失败或关闭开关时回退纯文本模板）
 
 指令
-  /日报            立即推送一次日报到当前会话（被动回复，永远不受主动消息限制）
+  /日报            立即推送一次日报到当前会话（被动回复，永远不受主动消息限制）。
+                  1.8.5：这是**唯一**会说「今日比赛已经全部结束啦」的路径（manual=True）——
+                  声明「今天的都打完了」只能由用户主动问出来；定时推送不替群里下这个结论
   /推送测试 [关键词…]  推一轮日报测试，验证主动消息权限（仅授权用户）。
-                  带关键词 = 只推给备注/群号匹配的会话，避免打扰其它群
+                  带关键词 = 只推给备注/群号匹配的会话，避免打扰其它群。
+                  1.8.5：与真实定时推送同口径（manual=False），文案一致才验得准
   /提醒测试 [关键词…]  推一轮**赛前提醒**测试（任选一场比赛渲染；不写幂等，不影响正式提醒）
   /群备注 [关键词] [备注]  给群绑自定义备注（群 ID 映射表），方便面板里选择；不填参数则查看
   /赛程 [天数]      查询未来 N 天比赛（默认取配置 upcoming_days，**最多 7 天**；
                   **含今天剩余场次**，今天算第 1 天——手动查时最关心今晚有没有比赛）
                   与日报末尾「未来 N 天」区块的口径**不同**：那个不含今天（明天算第 1 天），
                   因为今天的比赛日报正文里已经列过了。
+                  回复末尾附一句「数据获取时间」（1.8.1）：取自缓存 meta.generatedAt，
+                  按抓取循环报相对时间（13 分钟前），一眼看出这份赛程新不新
   /cf <handle>     查 Codeforces 用户战绩（Rating / 最高 Rating / 本周比赛，卡片图）
   /nk <uid>        查牛客用户战绩（同上，uid 是主页链接里的数字）
   /订阅日报         把当前会话加入订阅表
@@ -40,7 +45,9 @@
 
 日报名言彩蛋（1.4.0）
   日报末尾默认追加一句 `〖…〗`（模板项 daily_quote，默认值 `〖{quote}〗`），
-  内容取自 core/quotes.py 的内置库（名家名言 22 + 圈内梗 20 + 竞赛鸡汤 20）：
+  内容取自 core/quote_bank.py 的内置库（**9 类 591 条**：名家名言 271 / 圈内梗 68 /
+  竞赛鸡汤 42 / 三国杀 43 / 原神 43 / 星铁 38 / 绝区零 35 / 明日方舟 34 / 终末地 17），
+  游戏台词按作品单独分类（用户 2026-10-27 要求「游戏台词均分类至游戏名下」）：
     * 按**北京时间当天**抽 —— 同一天里定时推送、/日报、面板连点「推送测试」、
       多个群分别渲染，拿到的都是同一句；换一天自动换一句。
       想让每条消息都重抽，把配置 `daily_quote_random_each_time` 打开。
@@ -51,7 +58,7 @@
       {quote_by} {quote_cat} 四个占位符）。
     * 池为空时整块跳过，不会留下一个空的 `〖〗` 看着像插件坏了。
   1.6.0：名言库**可视化管理**（用户要求「名言库支持可视化管理，我要看到全部名言」）——
-  面板「名言库」区把每一条都列出来（内置 60+ 条 + 自建的），可以按分类/关键词筛、
+  面板「名言库」区把每一条都列出来（内置 591 条 + 自建的，上限见 MAX_LIST_ITEMS），可以按分类/关键词筛、
   逐条「屏蔽」（不合适的句子不再被抽中）或「恢复」，也能直接新增/删除自定义句子。
   屏蔽名单与自定义句子都存在 data/quotes.json（**不改动代码里的内置库**，升级不丢）；
   指令侧也能用 /名言 库 看全库概要（已屏蔽的会标 🚫）。
@@ -216,6 +223,9 @@ from .core.store import Store
 
 TZ_CN = timezone(timedelta(hours=8))
 TICK_SECONDS = 30  # 主循环心跳：每 30 秒判断一次各任务是否到点
+# QQ 官方适配器的平台名（PlatformMetadata.name）—— 推送前要给它们补登记「群会话场景」，
+# 原因见 _prime_qo_scene() 的注释（1.8.3）
+QO_PLATFORM_NAMES = ("qq_official", "qq_official_webhook")
 PROFILE_TIMEOUT = 120  # 单次战绩查询的硬超时（秒），防止 CF 抖动时把指令挂死
 MAX_LOOKAHEAD_DAYS = 7  # 「赛程 / 未来 N 天」的硬上限：配置和指令参数都不许超过它
 
@@ -231,6 +241,10 @@ REMIND_PLAN_LIMIT = 30
 # 测试提醒消息末尾追加的说明：一眼区分「测试」与「正式提醒」，
 # 免得群里同学被一条假提醒带着去蹲一场不存在的比赛。
 REMIND_TEST_NOTE = "\n\n（本条为测试消息，可忽略～）"
+
+# 名言分类的「旧默认值」（1.8.6）：名言库从 3 类扩到 9 类之前，配置里存的就是这三项。
+# 升级后若配置仍是**恰好**这三项，视为「从未自定义过」，自动跟进新默认（见 _quote_cats）。
+_LEGACY_QUOTE_CATS = ("classic", "meme", "cheer")
 
 
 def _jresp(obj, status_code: int = 200):
@@ -616,6 +630,8 @@ class ContestDailyPlugin(Star):
         self._push_fail_log: dict = {}       # {失败类别: 上次打日志的时间戳}
         self._push_fail_count: dict = {}     # {失败类别: 累计次数}
         self._remind_fail_count: dict = {}   # {"比赛id|umo": 连续失败次数}
+        # QQ 官方「适配器没有会话缓存」的提示去重（1.8.3，每会话只提示一次）
+        self._qo_cache_warned: set = set()
         # 手动推送测试（面板按钮 / /推送测试 指令）：全局互斥，防止连点把群刷爆
         self._test_push_lock = asyncio.Lock()
         self._last_push_result: dict | None = None  # 最近一次「推送一轮」的结果（面板展示用）
@@ -799,6 +815,13 @@ class ContestDailyPlugin(Star):
         "daily_section",
         "daily_item",
         "daily_empty",
+        # 1.8.0：比赛到点后从日报消失，全结束换成 daily_empty_done；正在进行的补 running_tag；
+        # 正文后面接「明日赛事」
+        "daily_empty_done",
+        "running_tag",
+        "daily_tomorrow_section",
+        "daily_tomorrow_item",
+        "daily_tomorrow_empty",
         "daily_upcoming_section",
         "daily_upcoming_item",
         "upcoming_title",
@@ -806,6 +829,8 @@ class ContestDailyPlugin(Star):
         "upcoming_empty",
         "upcoming_nodata",
         "upcoming_capped_note",
+        # 1.8.1：/赛程 回复末尾的「数据获取时间」（留空 = 不显示）
+        "upcoming_fetch_time",
         "profile_template",
         "profile_week_section",
         "profile_week_item",
@@ -873,12 +898,23 @@ class ContestDailyPlugin(Star):
         return [str(x) for x in self._quote_store()["blocked"] if str(x).strip()]
 
     def _quote_cats(self) -> list:
-        """启用哪些名言分类；配置写坏了就回退成「全开」。"""
+        """启用哪些名言分类；配置写坏了就回退成「全开」。
+
+        1.8.6 的迁移（名言库从 3 类扩到 9 类时留下的坑）：
+        AstrBot 在 WebUI 里保存插件配置时会**整份写回**，所以老用户机器上的
+        `daily_quote_cats` 很可能还是旧默认值 `["classic","meme","cheer"]` ——
+        升级后 6 个游戏分类虽然进了库，却一条也抽不到，用户只会觉得「加了没用」。
+        因此把「恰好等于旧默认三连」的值当作**从未自定义**处理，自动跟进新默认（9 类全开）。
+        真想只要这三类：把值改成只留一项（少一项就不再命中迁移）。
+        """
         try:
             v = self._cfg("daily_quote_cats", list(quote_lib.DEFAULT_CATS)) or []
         except Exception:  # noqa: BLE001
             return list(quote_lib.DEFAULT_CATS)
-        return list(v) if isinstance(v, (list, tuple)) else [v]
+        cats = list(v) if isinstance(v, (list, tuple)) else [v]
+        if len(cats) == 3 and {str(c).strip().lower() for c in cats} == set(_LEGACY_QUOTE_CATS):
+            return list(quote_lib.DEFAULT_CATS)
+        return cats
 
     def _quote_with_source(self) -> bool:
         """名言后面要不要附「—— 出处」。"""
@@ -909,7 +945,7 @@ class ContestDailyPlugin(Star):
     def _panel_quotes(self) -> dict:
         """面板「名言库」区要的整份数据：**全部**名言（含被屏蔽的）+ 分类摘要。
 
-        用户的原话是「我要看到全部名言」——所以这里不折叠、不省略（内置 60+ 条 + 自建
+        用户的原话是「我要看到全部名言」——所以这里不折叠、不省略（内置 591 条 + 自建
         最多 200 条都在 `MAX_LIST_ITEMS` 之内），每条都带 id / 来源 / 是否被屏蔽 /
         分类是否启用，面板据此渲染按钮与状态标签。
         """
@@ -1069,12 +1105,152 @@ class ContestDailyPlugin(Star):
         * `"other"` —— 网络抖动等临时故障，调用方可以有限重试。
         """
         try:
+            self._prime_qo_scene(umo)  # 1.8.3/1.8.4：QQ 官方群会话补登记（见方法注释）
             await self.context.send_message(umo, MessageChain().message(text))
             return True, ""
         except Exception as e:  # noqa: BLE001
             kind = "perm" if _is_perm_denied(str(e)) else "other"
             self._log_push_failure(umo, kind, e)
             return False, kind
+
+    def _prime_qo_scene(self, umo: str) -> bool:
+        """给 QQ 官方适配器补登记「这是群会话」（1.8.3 引入，1.8.4 加三级兜底）。成功返回 True。
+
+        ## 为什么需要它
+
+        AstrBot 4.29.x 的 qqofficial 适配器在发群消息前，只认自己内存里的
+        `_session_scene[session_id] == "group"`；这个缓存**只在收到「@机器人」的群消息时写入**
+        （唯一入口是 `on_group_at_message_create`），而且是**纯内存、无 TTL、全文件只写不删**。
+        换句话说：**只有适配器实例被重建时它才会变空** —— WebUI 里保存平台配置、
+        重载平台、平台断线重连、容器/进程重启、升级，都会重建实例。
+        变空之后、群里**再 @ 一次机器人**之前，所有主动推送都会打一条
+
+            [QQOfficial] No cached msg_id for session: xxx, skip send_by_session
+
+        然后**静默丢弃**（`return`，不抛异常）—— 插件侧拿到的是「成功」，
+        只能等用户自己发现消息没到。
+
+        用户 2026-10-18 实机正好命中这个窗口：12:00 日报、13:15 赛前提醒正常
+        （当时缓存还在），19:00 那场的提醒没到（期间实例被重建过、缓存清空；
+        用户明确说明这段时间**没人动过配置**，也没人在群里 @ 过机器人），
+        手动 `/提醒测试` 又正常（他刚发过 `/日报`，缓存被重新填上）。
+
+        注意：**群友的普通聊天不会刷新这个缓存** —— 那些消息在平台侧就被过滤了，
+        根本到不了适配器。所以「这期间群里有人说过话」不能作为缓存有效的依据。
+
+        ## 做法（三级兜底，因为这条命脉全捏在适配器实现上）
+
+        1. 首选**公开方法** `remember_session_scene(session_id, "group")`；
+        2. 方法没了（AstrBot 改接口）但私有 `_session_scene` dict 还在 → 直接写它；
+        3. 两条都不通 → **留一条 WARNING**（每会话一次）：推送可能被静默丢弃，
+           让人去群里 @ 一次机器人。**不允许再出现「插件说成功、实际没发」的沉默**。
+
+        补上之后适配器不会再 skip，群消息走主动消息通道（不需要 msg_id），
+        受平台「主动消息额度」约束（每群每天若干条；日报 1 条 + 提醒 1~2 条通常在额度内
+        —— 用户实机 12:00 日报、13:15 提醒本来就是这么发出去的，额度没被打满）。
+
+        **不改任何发送策略**，也不碰命令回复（命令回复走事件自身的 msg_id，被动回复，与本方法无关）。
+        任何异常都不允许影响推送本身。
+        """
+        try:
+            parts = str(umo).split(":", 2)
+            if len(parts) < 3:
+                return False
+            platform_id, msg_type, sid = parts
+            if "Group" not in msg_type:  # 只处理群消息（私聊本来就不需要 scene）
+                return False
+            insts = getattr(getattr(self.context, "platform_manager", None), "platform_insts", None)
+            if not insts:
+                return False
+            touched = False
+            for inst in insts:
+                try:
+                    meta = inst.meta()
+                    if getattr(meta, "name", "") not in QO_PLATFORM_NAMES:
+                        continue
+                    # umo 的前缀就是该适配器配置里的 id；对不上就不是这条会话的适配器
+                    inst_id = getattr(meta, "id", "") or ""
+                    if inst_id and inst_id != platform_id:
+                        continue
+                    # 发送时适配器会做 `session_id.rsplit("_", 1)[-1]`，两种 key 都补上
+                    # （多一条无用记录的成本为零，漏登记就又要静默丢消息）
+                    keys = [sid]
+                    tail = str(sid).rsplit("_", 1)[-1]
+                    if tail and tail != sid:
+                        keys.append(tail)
+
+                    # 诊断（1.8.3）：补登记**之前**先看一眼适配器里到底有没有现成缓存。
+                    # `scene` 与 `msg_id` 都空 = 正是「推送被静默丢弃」的条件 —— 这种时刻
+                    # 值得留一条日志（每会话只记一次）：以后再有「消息没到但日志说已推送」，
+                    # 一眼就能确认是适配器缓存丢失，而不是插件没发。
+                    _scenes = getattr(inst, "_session_scene", None)
+                    _mids = getattr(inst, "_session_last_message_id", None)
+                    _had = (isinstance(_scenes, dict) and _scenes.get(sid) == "group") or (
+                        isinstance(_mids, dict) and bool(_mids.get(sid))
+                    )
+                    remember = getattr(inst, "remember_session_scene", None)
+
+                    # 三级兜底：公开方法 → 私有 dict → 留可见告警。
+                    # 之所以要后两级：这招全靠适配器内部实现，AstrBot 一改接口就会失效，
+                    # 而失效时**推送是静默丢的**，不吭声等于又回到「看起来成功」的老坑。
+                    if callable(remember):
+                        if not _had:
+                            self._warn_qo_once(
+                                f"{inst_id or 'qo'}|{sid}",
+                                f"[contest_daily] 会话 {str(sid)[:10]}… 在 QQ 官方适配器里"
+                                f"没有会话缓存（平台重启/重载后会出现），已自动补登记 —— "
+                                f"本次推送不受影响",
+                            )
+                        for k in keys:
+                            remember(k, "group")
+                        touched = True
+                    elif isinstance(_scenes, dict):
+                        # 公开方法没了但私有 dict 还在（适配器改了方法名）—— 直接写
+                        if not _had:
+                            self._warn_qo_once(
+                                f"{inst_id or 'qo'}|{sid}",
+                                f"[contest_daily] 会话 {str(sid)[:10]}… 在 QQ 官方适配器里"
+                                f"没有会话缓存（平台重启/重载后会出现），已直接写 _session_scene 兜底"
+                                f" —— 本次推送不受影响",
+                            )
+                        self._warn_qo_once(
+                            f"noapi|{inst_id or 'qo'}",
+                            "[contest_daily] QQ 官方适配器没有 remember_session_scene 方法"
+                            "（AstrBot 可能调整了接口），已退化为直接写 _session_scene；"
+                            "推送能正常发，但建议升级插件到适配当前版本的最新版",
+                            level="warning",
+                        )
+                        for k in keys:
+                            _scenes[k] = "group"
+                        touched = True
+                    else:
+                        # 两条路都走不通 —— 这条推送**可能被平台静默丢弃**，必须让人看得见
+                        self._warn_qo_once(
+                            f"cannot|{inst_id or 'qo'}|{sid}",
+                            f"[contest_daily] 无法给 QQ 官方会话 {str(sid)[:10]}… 补登记群场景"
+                            f"（适配器既没有 remember_session_scene 也没有 _session_scene）；"
+                            f"若这条推送没到群里，请先在群里 @ 一次机器人，再查适配器缓存是否被清空",
+                            level="warning",
+                        )
+                except Exception:  # noqa: BLE001 单个适配器异常不影响推送
+                    continue
+            return touched
+        except Exception:  # noqa: BLE001 补登记失败绝不影响推送
+            return False
+
+    def _warn_qo_once(self, key: str, msg: str, level: str = "info") -> bool:
+        """补登记相关的日志：同一个 key 只打一次，避免每轮抓取/推送都刷屏。
+
+        返回 True 表示这次真的打出去了（测试用得上）。
+        """
+        if key in self._qo_cache_warned:
+            return False
+        self._qo_cache_warned.add(key)
+        if level == "warning":
+            logger.warning(msg)
+        else:
+            logger.info(msg)
+        return True
 
     def _log_push_failure(self, umo: str, kind: str, err: Exception) -> None:
         """推送失败日志：平台限制每天提示一次，其余按类别去重，避免刷屏。
@@ -1454,6 +1630,19 @@ class ContestDailyPlugin(Star):
 
     # ---------------------------------------------------------------- 调度
 
+    def _refresh_minutes(self) -> int:
+        """后台抓取周期（分钟）：配置 refresh_minutes，下限夹到 5。
+
+        抽出来是为了**只留一个口径** —— 调度循环按它决定多久抓一次，
+        `/赛程` 末尾那句「数据获取时间」也要按它说明「一般多久更新一次」。
+        两处各写一遍早晚会对不上（比如提示里说 30 分钟、实际 5 分钟跑一次）。
+        配置写坏（填了非数字）时退回默认 30 分钟。
+        """
+        try:
+            return max(5, int(self._cfg("refresh_minutes", 30)))
+        except (TypeError, ValueError):
+            return 30
+
     async def _main_loop(self):
         """主循环：每 30 秒醒来一次，按各自的节奏触发三条时间线。"""
         await asyncio.sleep(5)  # 启动后稍等，避开 AstrBot 初始化高峰
@@ -1465,7 +1654,7 @@ class ContestDailyPlugin(Star):
             try:
                 now = time.time()
                 # ① 抓取（联网）
-                if now - self._last_refresh >= max(5, int(self._cfg("refresh_minutes", 30))) * 60:
+                if now - self._last_refresh >= self._refresh_minutes() * 60:
                     await self._job_refresh()
                 # ② 日报（只读缓存）
                 await self._job_daily_if_due(now)
@@ -1820,6 +2009,10 @@ class ContestDailyPlugin(Star):
             tpl=self._templates(),
             platform_order=list(self._cfg("sources", ["cf", "nowcoder"])),
             lookahead_days=self._clamp_days(self._cfg("lookahead_days", 7))[0],
+            # 主动推送口径（1.8.5）：**不允许**说「今日比赛已经全部结束啦」，
+            # 正文为空一律走 daily_empty；正在进行的场次照常列出并标 running_tag。
+            # 定时推送、`/推送测试`、面板「推送测试」都走这里（后者就是在验真实推送效果）。
+            manual=False,
             **self._quote_opts(),
         )
         sent = 0
@@ -2543,6 +2736,9 @@ class ContestDailyPlugin(Star):
             tpl=self._templates(),
             platform_order=list(self._cfg("sources", ["cf", "nowcoder"])),
             lookahead_days=self._clamp_days(self._cfg("lookahead_days", 7))[0],
+            # 手动查询口径（1.8.5）：用户主动 @ 问的，才敢答「今日比赛已经全部结束啦」
+            # （前提是今天开赛的场次都在缓存里、且都已经结束）；有进行中的照常标出来。
+            manual=True,
             **self._quote_opts(),
         )
         yield event.plain_result(text)
@@ -2554,7 +2750,7 @@ class ContestDailyPlugin(Star):
         if deny:
             yield event.plain_result(deny)
             return
-        contests, _ = await asyncio.to_thread(self.store.load_contests)
+        contests, meta = await asyncio.to_thread(self.store.load_contests)
         tpl = self._templates()
         if not contests:
             yield event.plain_result(
@@ -2567,7 +2763,15 @@ class ContestDailyPlugin(Star):
         # 日报区块用 lookahead_days（不含今天）—— 见 render 层两个窗口函数
         d, capped = self._clamp_days(days or self._cfg("upcoming_days", 7))
         text = render.render_upcoming(
-            contests, int(time.time()), d, limit=UPCOMING_LIMIT, tpl=tpl
+            contests,
+            int(time.time()),
+            d,
+            limit=UPCOMING_LIMIT,
+            tpl=tpl,
+            # 1.8.1：末尾那句「数据获取时间」用得上 —— meta 是缓存里记的抓取时刻，
+            # interval_minutes 是后台抓取周期（默认 30 分钟），一起交给渲染层
+            meta=meta,
+            interval_minutes=self._refresh_minutes(),
         )
         if capped:
             text += render.render_config_text(

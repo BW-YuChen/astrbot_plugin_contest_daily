@@ -53,11 +53,30 @@ NK_CAT_USER = 15     # 自主创建赛（任何人自建，数量极多）
 # 默认收录：系列赛 + 高校校赛；自主创建赛不要（用户 2026-10-16 明确要求）
 NK_CATEGORIES_DEFAULT = (NK_CAT_SERIES, NK_CAT_SCHOOL)
 
-# 统一比赛模型字段：id / source / title / startAt(UTC秒) / durationMinutes / url / status / raw
+# 统一比赛模型字段：id / source / title / startAt(UTC秒) / durationMinutes /
+#   endAt(UTC秒，1.8.0 起；可能为 None) / url / status / raw
+# endAt 用来判断「比赛结束没 / 是否正在进行」，让日报在比赛到点后立刻更新
+# （渲染时按当前时间过滤，不必等下一次抓取；详见 core/render.py）。
 
 
 def _now() -> int:
     return int(time.time())
+
+
+def today_start_ts(now_ts: int | None = None) -> int:
+    """北京时间「今天 00:00」对应的 UTC 秒 —— 收录窗口的基准。
+
+    抓取层只丢**「今天零点之前就结束」**的场次，今天比完的（哪怕已经过了几小时）
+    一律留在缓存里。
+
+    ⚠️ 别把这条退回「结束超过 N 分钟就丢」（1.8.2 修的就是它）：那样 22:00 之后再抓
+    一轮，今天 19:00-21:00 那场练习赛就从缓存里消失了，日报于是说「今日没有比赛」——
+    正确的话是「今日比赛已经全部结束啦」。渲染层有自己的 `is_ended()` 过滤正文，
+    缓存里多留几条今天的历史场次**不会**多显示，反而是「今天到底有没有比赛」的唯一依据。
+    """
+    now_ts = now_ts or _now()
+    d = datetime.fromtimestamp(int(now_ts), TZ_CN)
+    return int(datetime(d.year, d.month, d.day, tzinfo=TZ_CN).timestamp())
 
 
 def _make_opener(use_proxy: bool) -> urllib.request.OpenerDirector:
@@ -114,13 +133,20 @@ def parse_cf(payload: str, now_ts: int | None = None) -> list[dict]:
         raise ValueError(f"cf status={data.get('status')}")
 
     out: list[dict] = []
+    today_start = today_start_ts(now_ts)
     for c in data.get("result", []):
-        if c.get("phase") != "BEFORE":  # 注意：不是 UPCOMING
-            continue
         ts = c.get("startTimeSeconds")
         if not ts:
             continue
         dur = c.get("durationSeconds") or 0
+        if c.get("phase") != "BEFORE":  # 注意：不是 UPCOMING
+            # 1.8.2：**正在打的**（CODING）和**今天刚打完的**（FINISHED / SYSTEM_TEST）
+            # 也要收 —— 否则凌晨那一轮重抓会把正在进行的跨天场次丢掉，22:00 之后那一轮
+            # 会把今天比完的丢掉，日报就只能说「今日没有比赛」而不是「今天的都比完了」。
+            # 历史场次照旧丢弃（contest.list 会把全部历史都返回，几千条）。
+            end = int(ts) + int(dur) if dur else None
+            if not (end and end >= today_start):
+                continue
         out.append(
             {
                 "id": f"cf:{c.get('id')}",
@@ -128,6 +154,10 @@ def parse_cf(payload: str, now_ts: int | None = None) -> list[dict]:
                 "title": c.get("name", "").strip(),
                 "startAt": int(ts),  # CF 本身就是秒
                 "durationMinutes": round(dur / 60) if dur else None,
+                # 结束时间（1.8.0）：CF 的场次常在北京时间 22:35 开、次日凌晨才结束，
+                # 有了这个字段渲染层就能「到点即从日报里消失 / 标进行中」，
+                # 不必按自然日截断（详见 core/render.py 的 contest_end_ts）。
+                "endAt": int(ts) + int(dur) if dur else None,
                 "url": f"https://codeforces.com/contest/{c.get('id')}",
                 "status": "upcoming" if ts > now_ts else "running",
                 "raw": {"type": c.get("type"), "relativeTimeSeconds": c.get("relativeTimeSeconds")},
@@ -183,6 +213,7 @@ def _parse_nk_items(
     """
     now_ts = now_ts or _now()
     cats = tuple(categories) if categories else NK_CATEGORIES_DEFAULT
+    today_start = today_start_ts(now_ts)
     out: list[dict] = []
     hits = 0
     for m in RE_NK_ITEM.finditer(page_html):
@@ -209,8 +240,14 @@ def _parse_nk_items(
         dur_ms = d.get("contestDuration")
         if not dur_ms and end_at:
             dur_ms = (end_at - start_at) * 1000
-        if start_at + (dur_ms or 0) / 1000 < now_ts - 3600:
-            continue  # 结束超过 1 小时的不再收录
+        # 收录窗口（1.8.2）：**只丢「今天 00:00 之前就结束」的场次**。
+        # 原来丢的是「结束超过 1 小时」的 —— 22:00 之后再抓一轮，今天 19:00-21:00
+        # 那场练习赛就从缓存里消失了，日报于是说「今日没有比赛」，而正确的话是
+        # 「今日比赛已经全部结束啦」。今天比完的必须留在缓存里（正文由渲染层的
+        # is_ended 过滤，不会多显示），否则「今天到底有没有比赛」就无从判断。
+        nk_end = end_at or (start_at + int(dur_ms / 1000) if dur_ms else None)
+        if (nk_end or start_at) < today_start:
+            continue
         status = "upcoming" if start_at > now_ts else "running"
         extra = d.get("settingInfo") or {}
         title = (d.get("contestName") or "").strip() or f"牛客比赛{data_id}"
@@ -221,6 +258,8 @@ def _parse_nk_items(
                 "title": title,
                 "startAt": start_at,
                 "durationMinutes": round(dur_ms / 60000) if dur_ms else None,
+                # 结束时间（1.8.0）：牛客直接给了 contestEndTime；没有就用时长折算
+                "endAt": end_at or (start_at + int(dur_ms / 1000) if dur_ms else None),
                 "url": f"https://ac.nowcoder.com/acm/contest/{data_id}",
                 "status": status,
                 "raw": {
@@ -238,11 +277,14 @@ def _parse_nk_items(
 
 
 def fetch_nowcoder(
-    categories: tuple[int, ...] | None = None
+    categories: tuple[int, ...] | None = None,
+    now_ts: int | None = None,
 ) -> tuple[list[dict], str | None]:
     """抓牛客：每个顶级分类一个请求（分类页之间同样限速 2s）。
 
     单分类失败不影响其他分类；「命中 0 条」才当成页面结构变化的错误上报。
+    `now_ts`：时间基准（收录窗口 = 只丢「今天 00:00 前就结束」的场次），默认真实当前时间；
+    测试传固定值，免得真实时间走过样例里比赛的结束时间后用例对不上（时间炸弹）。
     """
     cats = tuple(categories) if categories else NK_CATEGORIES_DEFAULT
     out: list[dict] = []
@@ -255,7 +297,7 @@ def fetch_nowcoder(
             errs.append(f"nowcoder[{cat}]: {text}")
             continue
         try:
-            items, hits = _parse_nk_items(text, None, cats)
+            items, hits = _parse_nk_items(text, now_ts, cats)
         except Exception as e:  # noqa: BLE001
             errs.append(f"nowcoder[{cat}]: 解析失败 {e}")
             continue

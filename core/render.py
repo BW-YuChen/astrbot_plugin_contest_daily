@@ -17,15 +17,36 @@
     {url}           比赛链接
     {minutes_ahead} 提前量（如 15）
 
-  每日日报 daily_title / daily_section / daily_item / daily_empty
+  每日日报 daily_title / daily_section / daily_item / daily_empty / daily_empty_done
     {platform}      平台显示名        {items}  该平台下的条目（已按行拼好）
     {count}         该平台的比赛数量   {total}  今日比赛总场次
     {time}          比赛时间 22:35    {title}  比赛名称
+    {end_time}      结束时间 01:05（1.8.0）      {running} 进行中标记（1.8.0）
     {url}           比赛链接          {date}   日报日期
     （daily_item 默认在比赛下一行附 `🔗{url}`；链接为空时该行自动消失）
     {quote}         今天的名言（已拼成一行，含出处，如「AC 一时爽 —— 算法竞赛圈」）
     {quote_text}    名言正文（不含出处）  {quote_by}  出处
     {quote_cat}     分类中文名（名家名言 / 圈内梗 / 竞赛鸡汤 / 自定义）
+
+  日报的时间口径（1.8.0，用户要求「比赛到点后立即更新日报」）
+    * **归属天 = 开赛时刻所在的自然日（北京时间）**，与结束时刻无关（1.8.5，用户 2026-10-27 定）：
+      10-26 22:35 开、10-27 01:50 结束的 CF 场属于 **10-26**；10-27 中午正文为空时
+      说「今日没有比赛」，而不是「今日比赛已经全部结束啦」
+    * **daily_empty_done 只准手动查询用**（1.8.5，用户 2026-10-27 追加）：`/日报`（manual=True）
+      才说「今日比赛已经全部结束啦」；主动推送正文为空一律走 daily_empty，
+      但**正在进行的场次照常列出并标 running_tag**（与手动一致）
+    * 正文只列**还没结束**的比赛：已结束的到点即从日报里消失，改成显示 daily_empty_done
+      （「今天已经没有比赛了」）。过滤发生在**渲染时**，所以缓存的赛程不用重抓，
+      `/日报` 一查就是最新的 —— 结束时间由 `contest_end_ts()` 现算（endAt 优先，
+      其次 startAt + durationMinutes；见 core/sources.py）
+    * 正在进行的那条后面自动补一行 `running_tag`（默认 `>正在进行中<`，留空 = 不标）；
+      想在别的位置标就把 {running} 写进条目模板
+    * 昨天开赛、此刻仍在进行的比赛也会列出来（CF 常在北京时间 22:35 开、次日凌晨结束，
+      跨天时段的日报不该把它吞掉）—— 但它只进正文，**不改变归属天**
+    * 「明日赛事」区块（daily_tomorrow_section / daily_tomorrow_item /
+      daily_tomorrow_empty，都是 1.8.0 新增）：明天 00:00~后天 00:00 自然日全天。
+      **1.8.2 起默认关闭**（和「未来 N 天」区块重复，谁配了未来赛程谁就不需要它），
+      想要就自己填「— 明日赛事 —\n{items}」；明天没比赛时默认不显示任何东西
 
   名言彩蛋 daily_quote（1.4.0，默认 `〖{quote}〗`，追加在日报最末尾）
     * 内容来自 core/quotes.py 的内置库，按**北京时间当天**抽 —— 同一天刷几次都一样，
@@ -60,6 +81,16 @@
     {emoji}         平台小图标          {max_days} 可查天数上限（夹紧提示用）
     其余占位符与 daily_item 完全相同（{title} {time} {date} {weekday} {duration} {url} …）
 
+  /赛程 末尾的「数据获取时间」upcoming_fetch_time（1.8.1，用户要求）
+    {fetched_at}    上一次抓到赛程的时刻（22:00；不是今天就带日期 10-15 13:28）
+    {fetched_ago}   相对现在多久（刚刚 / 11 分钟前 / 1 小时 20 分钟前 / 1 天 3 小时前）
+    {interval_minutes} 后台抓取周期（默认 30 分钟），做「每 {interval_minutes} 分钟自动更新」用
+    * 「按照循环的写法」—— 抓取是每隔 refresh_minutes 分钟跑一次的，所以这里给相对时间，
+      一眼就能看出这份赛程是刚抓的还是旧的；一般不会超过半小时
+    * 数据来自赛程缓存的 meta.generatedAt；某次抓取失败时缓存不覆盖，时间就停在上一次成功那次
+    * 留空 = 不显示这行；老缓存里读不到时间也**不显示**（不会冒出 `--:--` 这种噪音）
+    * 其余占位符（{days} {count} {limit}）与 upcoming_title 一致
+
 ⚠️「未来 N 天」在**两个地方故意不一样**（用户 2026-10-16 明确要求「区分开」）：
 
   | 地方 | 起算日 | 天数配置 | 理由 |
@@ -69,6 +100,10 @@
 
   两者都是**自然日、左闭右开**窗口，实现在 `_daily_future_window()` /
   `_query_future_window()` 里；不要合并成一个函数，那正是被分开的原因。
+
+  （1.8.0 补充：日报「未来 N 天」区块在「明日赛事」区块**开着**时会自动从
+  **后天**起算，起算日跟着挪一天 —— 同样是「重复没意义」。详见
+  `_daily_future_window(start_offset=...)`。）
 
 提示：模板里的占位符同时支持**全角大括号**（｛rating｝）和**中文名**（｛最高Rating｝），
       直接照着手机上看到的格式抄进配置即可，不需要记英文名。
@@ -112,6 +147,17 @@ DEFAULT_TEMPLATES = {
     "daily_section": "— {platform} —\n{items}",
     "daily_item": "⏰{time} {title}\n🔗{url}",
     "daily_empty": "今日没有Codeforces与牛客的竞赛，但依旧要坚持学习哦(*^-^)ﾉ🎉",
+    # 今天的比赛**都结束了**时用它（1.8.0）：比赛到点就从正文消失，全没了就换这句话
+    "daily_empty_done": "今日比赛已经全部结束啦，明天继续加油哦(*^-^)ﾉ🎉",
+    # 正在进行的比赛，在条目后面补一行（1.8.0；留空 = 不标）
+    "running_tag": ">正在进行中<",
+    # 明日赛事区块（1.8.0；**1.8.2 起默认关**）：很多用户已经在「未来 N 天」
+    # （daily_upcoming_section）里配了自己的未来赛程，再出一块「明日赛事」就重复了。
+    # 想要就自己填，比如「— 明日赛事 —\n{items}」。留空 = 整块不显示
+    "daily_tomorrow_section": "",
+    "daily_tomorrow_item": "⏰{time} {emoji} {title} {duration}\n🔗{url}",
+    # 明天没有比赛时要不要说一句（留空 = 不显示，默认）
+    "daily_tomorrow_empty": "",
     # 可选：要不要在日报末尾追加「未来 N 天」。留空 = 不显示（默认）
     "daily_upcoming_section": "",
     "daily_upcoming_item": "{date} {time} {platform} {title}\n🔗{url}",
@@ -124,6 +170,8 @@ DEFAULT_TEMPLATES = {
     "upcoming_empty": "📅 未来 {days} 天没有找到比赛",
     "upcoming_nodata": "📭 还没有赛程数据，正在抓取，请稍后再试",
     "upcoming_capped_note": "\n\nℹ️ 最多只能查看 {max_days} 天内的赛程，已按 {days} 天显示",
+    # 1.8.1：回复末尾报一句「这份赛程是什么时候抓的」（留空 = 不显示）
+    "upcoming_fetch_time": "☁️💡🎈数据获取时间：{fetched_at}（{fetched_ago}）",
     # ---- 用户战绩查询（/cf、/nk）----
     "profile_template": (
         "💡{handle}\n"
@@ -143,10 +191,15 @@ DEFAULT_TEMPLATES = {
 # 留空「有意义」的模板项 —— 合并配置时不回退成默认值
 EMPTY_MEANINGFUL = {
     "daily_upcoming_section",
+    "daily_empty_done",
+    "daily_tomorrow_section",
+    "daily_tomorrow_empty",
+    "running_tag",
     "daily_quote",
     "profile_week_empty",
     "profile_note",
     "upcoming_capped_note",
+    "upcoming_fetch_time",
 }
 
 # 全部标准占位符名。模板里写这些名字（任意大小写）时原样保留，不做别名转换。
@@ -156,6 +209,10 @@ STANDARD_KEYS = {
     "title", "time", "datetime", "minutes", "duration", "minutes_ahead", "total",
     "when", "weekday", "short_date", "emoji", "index", "max_days", "limit",
     "name", "rank", "rating_change",
+    # 1.8.0：结束时间 / 进行中标记
+    "end_time", "running",
+    # 1.8.1：/赛程 末尾的「数据获取时间」
+    "fetched_at", "fetched_ago", "interval_minutes",
     # 日报名言彩蛋（daily_quote / daily_title 等）
     "quote", "quote_text", "quote_by", "quote_cat",
     # 权限拒绝文案（deny_template）用
@@ -184,6 +241,12 @@ PLACEHOLDER_ALIASES = {
     "rating_change": ("分数变化", "rating变化", "变化"),
     "duration": ("时长",),
     "minutes": ("分钟数",),
+    "end_time": ("结束时间", "打完时间"),
+    "running": ("进行中标记", "比赛状态"),
+    # 1.8.1：/赛程 末尾的「数据获取时间」
+    "fetched_at": ("数据获取时间", "抓取时间", "数据时间", "更新时间", "数据更新时间"),
+    "fetched_ago": ("距今多久", "多久前", "数据新鲜度", "抓取于"),
+    "interval_minutes": ("抓取周期", "刷新周期", "更新间隔"),
     "datetime": ("完整时间",),
     "when": ("是哪天", "相对日期"),
     "weekday": ("星期", "周几"),
@@ -422,16 +485,36 @@ def _clean_item(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _render_item(t: dict, key: str, c: dict, now_ts: int | None = None) -> str:
-    """渲染一条比赛条目：套模板 + 自动补链接 + 清掉空链接残行。"""
+def _render_item(
+    t: dict, key: str, c: dict, now_ts: int | None = None, extra_kw: dict | None = None
+) -> str:
+    """渲染一条比赛条目：套模板 + 自动补链接 + 清掉空链接残行 + 进行中标记。
+
+    进行中的标记（1.8.0，用户要求「正在进行的那项后面加一行 >正在进行中<」）：
+    模板里**没写** `{running}` 时自动补一行；写了就用模板里的位置，不重复补。
+    判定同样走 `is_running()`（绝对时间戳，跨天场次也算得准）。
+
+    extra_kw 给调用方补额外占位符（/赛程 的 {emoji} / {index}）。
+    """
     tpl = _with_url(t.get(key) or "", bool(t.get("item_attach_url", True)))
-    return _clean_item(_safe_format(tpl, **_item_kwargs(c, t, now_ts)))
+    kw = _item_kwargs(c, t, now_ts)
+    if extra_kw:
+        kw.update(extra_kw)
+    text = _clean_item(_safe_format(tpl, **kw))
+    # 自动补标记：模板里没写 {running} 时才补。
+    # 这里用 strip() 只影响**自动补**的那一行（用户可能给 running_tag 写了首尾空格
+    # 来配 `{title}{running}` 这种内联写法，占位符值必须原样保留，不能提前洗掉）。
+    tag = (kw.get("running") or "").strip()
+    if tag and tag not in text:
+        text = f"{text}\n{tag}"
+    return text
 
 
 def _item_kwargs(c: dict, t: dict, now_ts: int | None = None) -> dict:
     """渲染单条比赛时可用的占位符。now_ts 作为 {when} 的相对日期基准。"""
     dt = _dt(c["startAt"]) if c.get("startAt") else None
     minutes = c.get("durationMinutes")
+    end = contest_end_ts(c)
     return {
         "title": c.get("title", ""),
         "time": dt.strftime("%H:%M") if dt else "--:--",
@@ -442,6 +525,10 @@ def _item_kwargs(c: dict, t: dict, now_ts: int | None = None) -> dict:
         "when": _when_label(dt, now_ts) if dt else "--",
         "minutes": minutes if minutes else "未知",
         "duration": _fmt_duration(minutes),
+        "end_time": _dt(end).strftime("%H:%M") if end else "--:--",
+        # 正在进行时的标记文本（不在进行中/模板留空 -> 空串）。
+        # 原样给，不 strip —— 用户可能在 running_tag 里留首尾空格做内联排版。
+        "running": (str(t.get("running_tag") or "") if now_ts and is_running(c, now_ts) else ""),
         "url": c.get("url", ""),
         "platform": _platform_name(t, c.get("source", "")),
         "source": c.get("source", ""),
@@ -476,16 +563,76 @@ def _midnight(ts: int, plus_days: int = 0) -> int:
     return int((d + timedelta(days=plus_days)).timestamp())
 
 
-def _daily_future_window(now_ts: int, days: int) -> tuple[int, int]:
+# ------------------------------------------------------------------ 比赛时间口径（1.8.0）
+
+# 时长未知时的兜底：CF / 牛客正常都会给时长，真缺了就按常见场次估一个，
+# 免得这场比赛永远「不结束」、一直挂在日报正文里。
+DEFAULT_DURATION_MINUTES = 180
+
+
+def contest_end_ts(c: dict) -> int | None:
+    """比赛的**结束时间**（UTC 秒）；算不出来返回 None。
+
+    优先用抓取时写好的 `endAt`（core/sources.py 1.8.0 起会填），没有就现算
+    `startAt + durationMinutes * 60`（老缓存里没 endAt，但有时长，同样能用）；
+    时长也缺就按 `DEFAULT_DURATION_MINUTES` 估。
+
+    ⚠️ **一律用绝对时间戳比较，绝不按自然日截断**：CF 的场次常在北京时间 22:35 开、
+    次日凌晨才结束（用户 2026-10-16 特别提到「注意 cf 的 utc+8 时区可能跨越天数」）。
+    谁想判断「结束了没」，都请调 `is_ended()` / `is_running()`，不要自己拿 date() 比。
+    """
+    st = c.get("startAt")
+    if not st:
+        return None
+    end = c.get("endAt")
+    if end:
+        try:
+            return int(end)
+        except (TypeError, ValueError):
+            pass
+    mins = c.get("durationMinutes")
+    try:
+        mins = int(mins) if mins else DEFAULT_DURATION_MINUTES
+    except (TypeError, ValueError):
+        mins = DEFAULT_DURATION_MINUTES
+    return int(st) + max(1, mins) * 60
+
+
+def is_running(c: dict, now_ts: int) -> bool:
+    """此刻是否**正在进行**（已开赛、还没结束）。"""
+    st = c.get("startAt")
+    end = contest_end_ts(c)
+    if not st or not end:
+        return False
+    return int(st) <= int(now_ts) < end
+
+
+def is_ended(c: dict, now_ts: int) -> bool:
+    """此刻是否**已经结束**（到点后就不该再出现在日报里）。"""
+    end = contest_end_ts(c)
+    return bool(end) and int(now_ts) >= end
+
+
+def _tomorrow_window(now_ts: int) -> tuple[int, int]:
+    """「明日赛事」区块的窗口：明天 00:00 ~ 后天 00:00（自然日全天，左闭右开）。"""
+    lo = _midnight(now_ts, 1)
+    return lo, lo + 86400
+
+
+def _daily_future_window(now_ts: int, days: int, start_offset: int = 1) -> tuple[int, int]:
     """**日报「未来 N 天」区块**的窗口：`[明天 00:00, 明天 00:00 + N 天)`。
 
     不含今天，明天算第 1 天（用户口径）。今天的比赛日报正文里已经按平台列过了，
     这里再出现一次就是重复，所以从明天零点起算。
 
+    `start_offset=2` 时从**后天**起算 —— 1.8.0 新增的「明日赛事」区块默认开启、
+    已经把明天列过一遍了，同一个理由（重复没意义）在这里同样成立，不能让用户
+    看到明天被列两遍。调用处会按「明日区块开没开」自动选 1 还是 2。
+
     窗口按自然日切、左闭右开；不能从当前时刻往后推 N×24 小时——那样最后一天
     会被截断（23:00 查「未来 1 天」，明天 23:59 的比赛反而看不到）。
     """
-    lo = _midnight(now_ts, 1)
+    lo = _midnight(now_ts, max(1, int(start_offset)))
     return lo, lo + max(0, int(days)) * 86400
 
 
@@ -574,6 +721,7 @@ def render_daily(
     quote_blocked: list | None = None,
     quote_source: bool = True,
     quote_fixed_daily: bool = True,
+    manual: bool = False,
 ) -> str:
     """每日日报。按平台分组，**没有比赛的平台不显示**。
 
@@ -588,8 +736,35 @@ def render_daily(
 
         〖你的 rating 会掉，你会的东西不会。〗
 
-    今天完全没有比赛时，只输出 daily_empty 那一段（名言照常追加）。
+    今天完全没有比赛时，只输出 daily_empty 那一段（名言照常追加）；
+    **今天的比赛已经全部结束**时改用 daily_empty_done（1.8.0，用户要求：
+    「已经结束的比赛不该再出现在日报里，然后回一句今天已经没有比赛了」）
+    —— 但这句**只给手动查询**（`manual=True`，即 `/日报`），主动推送永远不用它（1.8.5）。
     平台顺序遵循配置的 sources 顺序（默认 cf -> nowcoder）。
+
+    `manual` 的两个口径（用户 2026-10-27 追加的规则，1.8.5）：
+      * `manual=True`（`/日报` 手动 @ 触发）：今天开赛的场次**都已在缓存里且都已结束**时，
+        才敢说「今日比赛已经全部结束啦」；今天还有进行中的 → 正常日报 + 正在进行中标记；
+        今天压根没排比赛 → 「今日没有比赛」。
+      * `manual=False`（默认；定时推送 `_push_daily_to_subscribers`、`/推送测试`、面板测试）：
+        **不允许**说「今日比赛已经全部结束啦」—— 正文为空一律走 daily_empty。
+        主动消息不能替群里宣布「今天到此为止」：漏抓一场 / 临时加一场，那句话就是错的。
+        有进行中的比赛照常列出来并标 running_tag（这条与手动一致）。
+
+    「比赛归属哪一天」的唯一口径（用户 2026-10-27 定，1.8.5 落地）：
+      **按开赛时刻的自然日（北京时间）认定，与结束时刻无关。**
+      所以 10-26 22:35 开、10-27 01:50 结束的 CF 场属于 **10-26**；
+      10-27 中午的日报正文为空时，说「今日没有比赛」，不是「今日比赛已经全部结束啦」。
+
+    1.8.0 的时间口径（用户要求「到点立即更新日报」）：
+      * 正文只列**还没结束**的比赛（未开始 + 正在进行），已结束的到点即消失 ——
+        过滤发生在**渲染时**，所以缓存的赛程不用重新抓，`/日报` 一查就是最新的；
+      * 正在进行的那条后面会补一行 running_tag（默认 `>正在进行中<`）；
+      * 昨天开赛、此刻仍在进行的（CF 22:35 开、次日凌晨结束）也会列出来，
+        否则跨天时段查日报会把正在进行的那场凭空吞掉。**但它不改变归属天**
+        （1.8.5）：只进正文，不参与「今天有没有过比赛」的判定；
+      * 正文之后可选接「明日赛事」区块（daily_tomorrow_section，1.8.2 起默认关，
+        配了「未来 N 天」的用户用不到它）。
     """
     t = merge_templates(tpl)
     order = list(platform_order or ["cf", "nowcoder"])
@@ -605,44 +780,86 @@ def render_daily(
         fixed_daily=quote_fixed_daily,
     )
 
-    # 今日的比赛（含正在进行中的）
-    todays = [c for c in contests if c.get("startAt") and _dt(c["startAt"]).date() == today]
-    todays.sort(key=lambda x: x["startAt"])
+    # 「今天有过比赛」（用来区分「本来就没有」和「都比完了」）：
+    #   **只看开赛时刻是不是今天**，与结束时刻无关 —— 归属天口径（1.8.5）。
+    #
+    #   ⚠️ 1.8.2 曾经把「结束时刻落在今天」也算成今天有比赛，用来给「昨天 22:35 开、
+    #   今天凌晨 01:05 结束」的 CF 跨天场兜底。这条**已被 2026-10-27 的口径推翻**：
+    #   那种场次属于**昨天**，不属于今天。原来的写法会让每场 CF 跨天场都把第二天
+    #   默认成「今天有比赛」，于是第二天中午（比赛早打完了、今天也没有新场）的日报
+    #   会说「今日比赛已经全部结束啦」——用户实测撞上，要的是「今日没有比赛」。
+    today_all = [
+        c for c in contests if c.get("startAt") and _dt(c["startAt"]).date() == today
+    ]
+    # 正文 = 今天开赛、还没结束的（未开始 + 正在进行）
+    body = [c for c in today_all if not is_ended(c, now_ts)]
+    # 跨天场次：昨天开赛、此刻仍在进行 —— 也要显示（CF 常见）。
+    # 用户 2026-10-27 确认：这类场次**保留显示**（「比赛还在打」这个事实不能丢），
+    # 但归属天仍算昨天，所以它只进正文，**不**参与上面的「今天有没有过比赛」判定。
+    crossing = [
+        c
+        for c in contests
+        if c.get("startAt")
+        and _dt(c["startAt"]).date() != today
+        and is_running(c, now_ts)
+    ]
+    body.extend(crossing)
+    body.sort(key=lambda x: x["startAt"])
 
-    head = _safe_format(t["daily_title"], date=date_cn, total=len(todays), **qk)
+    head = _safe_format(t["daily_title"], date=date_cn, total=len(body), **qk)
 
-    if not todays:
-        out = head + "\n" + _safe_format(t["daily_empty"], date=date_cn, total=0, **qk)
-        return _append_quote(out, t, qk, now_ts)
+    if body:
+        # 按平台分组；平台顺序遵循配置，未登记的源追加在后面
+        groups: dict = {}
+        for c in body:
+            groups.setdefault(c.get("source", ""), []).append(c)
+        ordered = [s for s in order if s in groups] + [s for s in groups if s not in order]
 
-    # 按平台分组；平台顺序遵循配置，未登记的源追加在后面
-    groups: dict = {}
-    for c in todays:
-        groups.setdefault(c.get("source", ""), []).append(c)
-    ordered = [s for s in order if s in groups] + [s for s in groups if s not in order]
-
-    sections = []
-    for src in ordered:
-        items = groups[src]
-        item_text = "\n".join(_render_item(t, "daily_item", c, now_ts) for c in items)
-        sections.append(
-            _safe_format(
-                _with_items(t["daily_section"]),
-                platform=_platform_name(t, src),
-                source=src,
-                count=len(items),
-                items=item_text,
-                **qk,
+        sections = []
+        for src in ordered:
+            items = groups[src]
+            item_text = "\n".join(_render_item(t, "daily_item", c, now_ts) for c in items)
+            sections.append(
+                _safe_format(
+                    _with_items(t["daily_section"]),
+                    platform=_platform_name(t, src),
+                    source=src,
+                    count=len(items),
+                    items=item_text,
+                    **qk,
+                )
             )
-        )
+        out = head + "\n" + "\n\n".join(sections)
+    else:
+        # 「今天压根没有比赛」和「今天的都比完了」说不同的话 —— 但**只有手动查询**才准这么说
+        # （用户 2026-10-27 追加，1.8.5）：
+        #   * 手动 `/日报`（manual=True）：今天开赛的场次都在缓存里、且都已经结束 →
+        #     用 daily_empty_done（「今日比赛已经全部结束啦」）。这句话等于替群里
+        #     「宣布今天到此为止」，只有用户主动问了、插件才能确信地答；
+        #   * 主动推送（manual=False，**默认**）：一律 daily_empty。定时消息不该替用户
+        #     下这个结论 —— 漏抓一场、临时加一场，那句话就是错的，而且没法撤回。
+        # 走到这条分支 = 正文为空 = 没有「未开始 / 正在进行」的场次，
+        # 所以「有进行中的就标正在进行中」的情况自然落在上面的正常日报里。
+        if manual and today_all:
+            empty_tpl = t.get("daily_empty_done") or t["daily_empty"]
+        else:
+            empty_tpl = t["daily_empty"]
+        out = head + "\n" + _safe_format(empty_tpl, date=date_cn, total=0, **qk)
 
-    out = head + "\n" + "\n\n".join(sections)
+    # 正文之后的区块：两条路径（有比赛 / 没比赛）都要接上。
+    # ⚠️ 曾经这里是 `if not body: ... return`，一提前返回就把「明日赛事」「未来 N 天」
+    # 全跳过了 —— 1.8.0 加了「到点即从正文消失」之后，21:00 之后查日报就会连明天的
+    # 赛程一起看不到（用户恰恰要求「接着写明日赛事」）。所以改成统一往后走。
+    out += _tomorrow_block(t, contests, now_ts, qk)
 
     # 可选：追加「未来 N 天」（默认模板留空 -> 不渲染）
-    # 口径：不含今天，明天算第 1 天；今天的比赛上面已经列过了，不重复
+    # 口径：不含今天，明天算第 1 天；今天的比赛上面已经列过了，不重复。
+    # 1.8.0：「明日赛事」区块开着时，明天也已列过 —— 那就从**后天**起算，
+    # 免得明天被列两遍（用户对「重复」很敏感：「重复没意义」）。
     up_tpl = t.get("daily_upcoming_section") or ""
     if up_tpl.strip() and lookahead_days > 0:
-        lo, hi = _daily_future_window(now_ts, lookahead_days)
+        _has_tomorrow_block = bool(str(t.get("daily_tomorrow_section") or "").strip())
+        lo, hi = _daily_future_window(now_ts, lookahead_days, 2 if _has_tomorrow_block else 1)
         futures = [
             c for c in contests if c.get("startAt") and lo <= c["startAt"] < hi
         ]
@@ -664,6 +881,51 @@ def render_daily(
     return _append_quote(out, t, qk, now_ts)
 
 
+def _tomorrow_block(t: dict, contests: list[dict], now_ts: int, qk: dict) -> str:
+    """「明日赛事」区块（1.8.0）：接在今天正文后面；没内容就返回空串。
+
+    * 窗口 = 明天的自然日全天（`_tomorrow_window`），不含今天也不含后天；
+    * 明天的比赛不可能「已结束」，但仍走 `is_ended` 过滤 —— 数据源偶尔会给到
+      已经比完的场次，挡一下更稳；
+    * `daily_tomorrow_section` 留空 = 整块关闭（用户可能在配置里改回老样子）；
+    * 明天没比赛时默认**什么都不显示**；想显示就填 `daily_tomorrow_empty`。
+    """
+    tpl = str(t.get("daily_tomorrow_section") or "")
+    if not tpl.strip():
+        return ""
+    lo, hi = _tomorrow_window(now_ts)
+    items = [
+        c
+        for c in contests
+        if c.get("startAt") and lo <= c["startAt"] < hi and not is_ended(c, now_ts)
+    ]
+    if not items:
+        empty = str(t.get("daily_tomorrow_empty") or "").strip()
+        if not empty:
+            return ""
+        return "\n\n" + _safe_format(empty, date=_dt(now_ts).strftime("%Y-%m-%d"), count=0, **qk)
+    items.sort(key=lambda x: x["startAt"])
+    emoji_map = t.get("platform_emoji") or PLATFORM_EMOJI
+    rows = [
+        _render_item(
+            t,
+            "daily_tomorrow_item",
+            c,
+            now_ts,
+            {"emoji": emoji_map.get(c.get("source", ""), "⚪")},
+        )
+        for c in items
+    ]
+    return "\n\n" + _safe_format(
+        _with_items(tpl),
+        platform="",
+        count=len(items),
+        items="\n".join(rows),
+        days=1,
+        **qk,
+    )
+
+
 def _append_quote(out: str, t: dict, qk: dict, now_ts: int) -> str:
     """把 daily_quote 那一段追加到日报末尾。
 
@@ -681,43 +943,159 @@ def _append_quote(out: str, t: dict, qk: dict, now_ts: int) -> str:
 
 # ======================= 手动查询（/赛程） =======================
 
+
+def _fmt_ago(seconds: int) -> str:
+    """把「已经过去多少秒」说成口语化的相对时间。
+
+    粒度随跨度自动放粗，避免出现「1439 分钟前」这种读不出量级的写法：
+      < 1 分钟 -> 刚刚        < 1 小时 -> N 分钟前
+      < 1 天   -> N 小时 M 分钟前（整点就省掉分钟）
+      >= 1 天  -> N 天 M 小时前（整天就省掉小时）
+    """
+    s = int(seconds)
+    if s < 0:  # 时钟回拨 / 缓存里的时间在未来 —— 一律当「刚刚」，不显示负数
+        s = 0
+    if s < 60:
+        return "刚刚"
+    m = s // 60
+    if m < 60:
+        return f"{m} 分钟前"
+    h, mm = divmod(m, 60)
+    if h < 24:
+        return f"{h} 小时 {mm} 分钟前" if mm else f"{h} 小时前"
+    d, hh = divmod(h, 24)
+    return f"{d} 天 {hh} 小时前" if hh else f"{d} 天前"
+
+
+def parse_fetched_ts(meta: dict | None) -> int | None:
+    """从赛程缓存的 meta 里取出「上一次抓到赛程的时间」（UTC 秒）。
+
+    缓存里存的是 `generatedAt`（ISO 8601、带 +08:00，由 core/sources.py 的
+    fetch_all 写入）；老版本缩写成 `lastSuccess` 的也认。取不到（缓存很旧 /
+    文件被手改坏 / 格式不认识）一律返回 None —— 调用方据此**不显示**那一行，
+    而不是显示一个 `--:--` 去污染消息。
+    """
+    if not isinstance(meta, dict):
+        return None
+    raw = meta.get("generatedAt") or meta.get("lastSuccess")
+    # 只认 ISO 字符串。数字（哪怕是合法时间戳）也一律当没给 —— 缓存里存的就是字符串，
+    # 真出现数字说明文件被人手改过，宁可少显示一行，也别把 123 渲染成「56 年前」。
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ_CN)  # 没带时区就按北京时间理解
+    return int(dt.timestamp())
+
+
+def fetch_time_line(
+    t: dict, meta: dict | None, now_ts: int, interval_minutes: int = 0, **extra
+) -> str:
+    """「数据获取时间」那一行（/赛程 回复末尾，2026-10-16 用户需求）。
+
+    用户原话：「当赛程询问的回复末尾加一句『☁️💡🎈数据获取时间：{上一次抓取的
+    时间，一般是半个小时内，按照循环的写法}』」。
+
+    「按照循环的写法」= 顺着**抓取循环**来表达新鲜度：赛程是后台每隔
+    refresh_minutes（默认 30）分钟刷一次的，所以这里报的是相对时间
+    （`刚刚` / `11 分钟前`），一眼就能看出手上这份赛程是刚抓的还是旧的，
+    正常情况下不会超过半小时。
+
+    时间取自缓存 meta.generatedAt —— 某次抓取失败时缓存**不覆盖**，
+    这个时间就停在上一次成功那一次，正是用户想知道的「上一次抓取时间」。
+    """
+    tpl = t.get("upcoming_fetch_time")
+    if not isinstance(tpl, str) or not tpl.strip():
+        return ""  # 留空 = 不显示这行（EMPTY_MEANINGFUL）
+    ts = parse_fetched_ts(meta)
+    if not ts:
+        return ""
+    now = int(now_ts)
+    same_day = _dt(ts).date() == _dt(now).date()
+    kw = {
+        # 同一天只报时刻（22:00）；跨天了才补上日期，否则「22:00 前」会看不出是哪天
+        "fetched_at": _dt(ts).strftime("%H:%M" if same_day else "%m-%d %H:%M"),
+        "fetched_ago": _fmt_ago(now - ts),
+        "interval_minutes": max(0, int(interval_minutes or 0)),
+    }
+    kw.update(extra)
+    return _tidy(_safe_format(tpl, **kw))
+
+
+def _append_note(base: str, note: str) -> str:
+    """把一段可选小字接在正文末尾（`note` 为空则原样返回）。"""
+    if not note:
+        return base
+    return _tidy(f"{base}\n\n{note}")
+
+
 def render_upcoming(
     contests: list[dict],
     now_ts: int,
     days: int = 7,
     limit: int = 15,
     tpl: dict | None = None,
+    meta: dict | None = None,
+    interval_minutes: int = 0,
 ) -> str:
-    """ /赛程 N：未来 N 天全部未开赛比赛（**含今天剩余场次**，今天算第 1 天）。
+    """ /赛程 N：未来 N 天全部**还没结束**的比赛（**含今天剩余场次**，今天算第 1 天）。
 
     与日报的「未来 N 天」区块**故意不同**（用户 2026-10-16 要求区分开）：
     手动查询时最有用的是「今晚还有没有比赛」，所以不从明天起算。
     详见 `_query_future_window()`。
 
-    全部文案可在配置里改（upcoming_title / upcoming_item / upcoming_empty）。
-    条目之间自动空一行；每条比赛默认在下一行附 🔗链接（与日报一致的兜底规则）。
+    1.8.0：过滤条件从「还没开赛」改成「**还没结束**」（`is_ended`）——
+      * 正在进行的那场会**列在最前面**，并在后面补一行 running_tag（>正在进行中<）；
+      * 已经比完的到点即消失，不必等下一次抓取。
+      这正是「今晚还有没有比赛」该有的答案：正在打的那场当然算「还有」。
+
+    1.8.1：末尾追加一句 `upcoming_fetch_time`（数据获取时间）—— `meta` 是
+      `Store.load_contests()` 一起返回的缓存元信息，`interval_minutes` 是后台
+      抓取周期（配置 refresh_minutes）。查空了的回复**也带**这句：用户看到
+      「没有比赛」时正好需要知道这份「没有」是什么时候的数据。
+
+    全部文案可在配置里改（upcoming_title / upcoming_item / upcoming_empty /
+    upcoming_fetch_time）。条目之间自动空一行；每条比赛默认在下一行附
+    🔗链接（与日报一致的兜底规则）。
     """
     t = merge_templates(tpl)
-    lo, hi = _query_future_window(now_ts, days)
-    items = [c for c in contests if c.get("startAt") and lo <= c["startAt"] < hi]
+    _, hi = _query_future_window(now_ts, days)
+    items = [
+        c
+        for c in contests
+        if c.get("startAt") and c["startAt"] < hi and not is_ended(c, now_ts)
+    ]
     items.sort(key=lambda x: x["startAt"])
     items = items[:limit]
+
+    def _note(count: int) -> str:
+        return fetch_time_line(
+            t, meta, now_ts, interval_minutes, days=days, count=count, limit=limit
+        )
+
     if not items:
-        return _safe_format(t["upcoming_empty"], days=days, count=0, limit=limit)
+        body = _safe_format(t["upcoming_empty"], days=days, count=0, limit=limit)
+        return _append_note(body, _note(0))
 
     emoji_map = t.get("platform_emoji") or PLATFORM_EMOJI
-    attach = bool(t.get("item_attach_url", True))
-    item_tpl = _with_url(t.get("upcoming_item") or "", attach)
-    rows = []
-    for i, c in enumerate(items, 1):
-        kw = _item_kwargs(c, t, now_ts)
-        kw["emoji"] = emoji_map.get(c.get("source", ""), "⚪")
-        kw["index"] = i
-        rows.append(_clean_item(_safe_format(item_tpl, **kw)))
+    rows = [
+        _render_item(
+            t,
+            "upcoming_item",
+            c,
+            now_ts,
+            {"emoji": emoji_map.get(c.get("source", ""), "⚪"), "index": i},
+        )
+        for i, c in enumerate(items, 1)
+    ]
     head = _safe_format(
         t["upcoming_title"], days=days, count=len(items), total=len(items), limit=limit
     )
-    return _tidy(head + "\n\n" + "\n\n".join(rows))
+    out = _tidy(head + "\n\n" + "\n\n".join(rows))
+    return _append_note(out, _note(len(items)))
 
 
 # ======================= 用户战绩（/cf、/nk）=======================

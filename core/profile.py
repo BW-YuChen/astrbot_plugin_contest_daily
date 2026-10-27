@@ -596,6 +596,7 @@ class ProfileFetcher:
         problemset_ttl_hours: int = 24,
         status_count: int = 10000,
         max_workers: int = 3,
+        now_ts: int | None = None,
     ):
         self.cache = cache
         self.week_days = max(1, int(week_days))
@@ -604,6 +605,14 @@ class ProfileFetcher:
         self.problemset_ttl = max(1, int(problemset_ttl_hours)) * 3600
         self.status_count = max(1, int(status_count))
         self.max_workers = max(1, int(max_workers))
+        # 时间基准（1.8.3）：默认走真实时钟；测试传固定值，免得「本周战绩」这类
+        # 按「最近 N 天」算窗口的断言跟着真实日期漂移（样本是真实 CF 数据，
+        # 过几天就会被挤出窗口 —— 这种用例不该失败在时间上）。
+        self._now_ts = int(now_ts) if now_ts else None
+
+    def _now(self) -> int:
+        """当前时间（UTC 秒）。线上走真实时钟，测试可注入固定值。"""
+        return self._now_ts if self._now_ts else int(time.time())
 
     # ---------- 缓存包装 ----------
 
@@ -757,7 +766,7 @@ class ProfileFetcher:
         if hit:
             return {**hit, "cached": True}, None
 
-        now = int(time.time())
+        now = self._now()
         q = urllib.parse.quote(handle)
 
         # ① 三个互不依赖的请求一次性错峰并发发出（详见 _parallel）
@@ -912,7 +921,7 @@ class ProfileFetcher:
         if hit:
             return {**hit, "cached": True}, None
 
-        now = int(time.time())
+        now = self._now()
         ref = f"{NK_BASE}/acm/contest/profile/{uid}"
 
         def _practice() -> tuple[bool, str]:

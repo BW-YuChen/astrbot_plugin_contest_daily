@@ -483,7 +483,7 @@ class Store:
     #
     # 用户要求：「名言库支持可视化管理，我要看到全部名言」。
     #
-    # 内置的 60+ 条写在 core/quotes.py 里（代码的一部分，升级插件就会覆盖），所以
+    # 内置的 591 条写在 core/quote_bank.py 里（代码的一部分，升级插件就会覆盖），所以
     # 「管理」不能靠改内置库，而是把用户的意志单独落一份：
     #   custom  面板里自己加的句子（与配置项 daily_quote_extra 合成同一个抽取池）
     #   blocked 屏蔽名单 —— 里面存的是 quotes.quote_id(正文)（`builtin:<sha1前10>`），
@@ -493,7 +493,11 @@ class Store:
     # 塞进 sent_log.json 或 subscriptions.json 只会让「退订」「重置」这类操作更难解释。
 
     MAX_CUSTOM_QUOTES = 200
-    MAX_BLOCKED_QUOTES = 500
+    # 屏蔽名单上限。**必须 ≥ 内置库条数 + 自定义上限**，否则用户点「屏蔽」到上限后
+    # 后面每一条都静默失败（面板只回一句「已达上限」，人根本不知道为什么）。
+    # 1.8.6：内置库从 62 条扩到 591 条，原来的 500 直接把上限撑破了 —— 实测「全屏蔽」
+    # 只能写进 500 条，剩下 91 条仍会被抽中。随库扩容，这里同步抬到 1200。
+    MAX_BLOCKED_QUOTES = 1200
 
     def get_quotes(self) -> dict:
         """返回 `{"custom": [{"text","by"}...], "blocked": [id...]}`。坏文件一律自愈成空。"""
