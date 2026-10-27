@@ -44,9 +44,9 @@
     * 昨天开赛、此刻仍在进行的比赛也会列出来（CF 常在北京时间 22:35 开、次日凌晨结束，
       跨天时段的日报不该把它吞掉）—— 但它只进正文，**不改变归属天**
     * 「明日赛事」区块（daily_tomorrow_section / daily_tomorrow_item /
-      daily_tomorrow_empty，都是 1.8.0 新增）：明天 00:00~后天 00:00 自然日全天。
-      **1.8.2 起默认关闭**（和「未来 N 天」区块重复，谁配了未来赛程谁就不需要它），
-      想要就自己填「— 明日赛事 —\n{items}」；明天没比赛时默认不显示任何东西
+      daily_tomorrow_empty）**已在 1.8.9 整块移除** —— 用户 2026-10-27：
+      「删掉这个明日赛事的模块，后面有未来 N 天就足够了」。想看明天的场次用
+      daily_upcoming_section：它天然从明天起算，口径一致，不必再维护两套模板
 
   名言彩蛋 daily_quote（1.4.0，默认 `〖{quote}〗`，追加在日报最末尾）
     * 内容来自 core/quotes.py 的内置库，按**北京时间当天**抽 —— 同一天刷几次都一样，
@@ -101,9 +101,8 @@
   两者都是**自然日、左闭右开**窗口，实现在 `_daily_future_window()` /
   `_query_future_window()` 里；不要合并成一个函数，那正是被分开的原因。
 
-  （1.8.0 补充：日报「未来 N 天」区块在「明日赛事」区块**开着**时会自动从
-  **后天**起算，起算日跟着挪一天 —— 同样是「重复没意义」。详见
-  `_daily_future_window(start_offset=...)`。）
+  （1.8.0 曾让日报区块在「明日赛事」开着时从**后天**起算；1.8.9 删掉那个区块后
+  又回到「一律从明天起算」，`_daily_future_window()` 只剩一种口径。）
 
 提示：模板里的占位符同时支持**全角大括号**（｛rating｝）和**中文名**（｛最高Rating｝），
       直接照着手机上看到的格式抄进配置即可，不需要记英文名。
@@ -156,13 +155,8 @@ DEFAULT_TEMPLATES = {
     "daily_empty_done": "今日比赛已经全部结束啦，明天继续加油哦(*^-^)ﾉ🎉",
     # 正在进行的比赛，在条目后面补一行（1.8.0；留空 = 不标）
     "running_tag": ">正在进行中<",
-    # 明日赛事区块（1.8.0；**1.8.2 起默认关**）：很多用户已经在「未来 N 天」
-    # （daily_upcoming_section）里配了自己的未来赛程，再出一块「明日赛事」就重复了。
-    # 想要就自己填，比如「— 明日赛事 —\n{items}」。留空 = 整块不显示
-    "daily_tomorrow_section": "",
-    "daily_tomorrow_item": "⏰{time} {emoji} {title} {duration}\n🔗{url}",
-    # 明天没有比赛时要不要说一句（留空 = 不显示，默认）
-    "daily_tomorrow_empty": "",
+    # （1.8.9 移除了「明日赛事」daily_tomorrow_*：和下面的「未来 N 天」重复，
+    #   用户要的就是后者 —— 它从明天起算，本来就把明天含在里面）
     # 可选：要不要在日报末尾追加「未来 N 天」。留空 = 不显示（默认）
     "daily_upcoming_section": "",
     "daily_upcoming_item": "{date} {time} {platform} {title}\n🔗{url}",
@@ -201,8 +195,6 @@ DEFAULT_TEMPLATES = {
 EMPTY_MEANINGFUL = {
     "daily_upcoming_section",
     "daily_empty_done",
-    "daily_tomorrow_section",
-    "daily_tomorrow_empty",
     "running_tag",
     "daily_quote",
     "profile_week_empty",
@@ -623,26 +615,20 @@ def is_ended(c: dict, now_ts: int) -> bool:
     return bool(end) and int(now_ts) >= end
 
 
-def _tomorrow_window(now_ts: int) -> tuple[int, int]:
-    """「明日赛事」区块的窗口：明天 00:00 ~ 后天 00:00（自然日全天，左闭右开）。"""
-    lo = _midnight(now_ts, 1)
-    return lo, lo + 86400
-
-
-def _daily_future_window(now_ts: int, days: int, start_offset: int = 1) -> tuple[int, int]:
+def _daily_future_window(now_ts: int, days: int) -> tuple[int, int]:
     """**日报「未来 N 天」区块**的窗口：`[明天 00:00, 明天 00:00 + N 天)`。
 
     不含今天，明天算第 1 天（用户口径）。今天的比赛日报正文里已经按平台列过了，
     这里再出现一次就是重复，所以从明天零点起算。
 
-    `start_offset=2` 时从**后天**起算 —— 1.8.0 新增的「明日赛事」区块默认开启、
-    已经把明天列过一遍了，同一个理由（重复没意义）在这里同样成立，不能让用户
-    看到明天被列两遍。调用处会按「明日区块开没开」自动选 1 还是 2。
+    （1.8.0 曾有 `start_offset=2` 的写法，让窗口在产品内置的「明日赛事」区块
+    开着时从后天起算，避免明天被列两遍；1.8.9 把那个区块整块删掉后，
+    这里也就只剩「从明天起算」一种口径。）
 
     窗口按自然日切、左闭右开；不能从当前时刻往后推 N×24 小时——那样最后一天
     会被截断（23:00 查「未来 1 天」，明天 23:59 的比赛反而看不到）。
     """
-    lo = _midnight(now_ts, max(1, int(start_offset)))
+    lo = _midnight(now_ts, 1)
     return lo, lo + max(0, int(days)) * 86400
 
 
@@ -774,8 +760,9 @@ def render_daily(
       * 昨天开赛、此刻仍在进行的（CF 22:35 开、次日凌晨结束）也会列出来，
         否则跨天时段查日报会把正在进行的那场凭空吞掉。**但它不改变归属天**
         （1.8.5）：只进正文，不参与「今天有没有过比赛」的判定；
-      * 正文之后可选接「明日赛事」区块（daily_tomorrow_section，1.8.2 起默认关，
-        配了「未来 N 天」的用户用不到它）。
+      * 正文之后可选接「未来 N 天」（daily_upcoming_section，从**明天**起算）。
+        1.8.0 曾另有一块内置的「明日赛事」，1.8.9 已整块删掉 —— 用户 2026-10-27：
+        「删掉这个明日赛事的模块，后面有未来 N 天就足够了」。
     """
     t = merge_templates(tpl)
     order = list(platform_order or ["cf", "nowcoder"])
@@ -858,19 +845,15 @@ def render_daily(
         out = head + "\n" + _safe_format(empty_tpl, date=date_cn, total=0, **qk)
 
     # 正文之后的区块：两条路径（有比赛 / 没比赛）都要接上。
-    # ⚠️ 曾经这里是 `if not body: ... return`，一提前返回就把「明日赛事」「未来 N 天」
+    # ⚠️ 曾经这里是 `if not body: ... return`，一提前返回就把「未来 N 天」
     # 全跳过了 —— 1.8.0 加了「到点即从正文消失」之后，21:00 之后查日报就会连明天的
-    # 赛程一起看不到（用户恰恰要求「接着写明日赛事」）。所以改成统一往后走。
-    out += _tomorrow_block(t, contests, now_ts, qk)
+    # 赛程一起看不到。所以改成统一往后走。
 
     # 可选：追加「未来 N 天」（默认模板留空 -> 不渲染）
     # 口径：不含今天，明天算第 1 天；今天的比赛上面已经列过了，不重复。
-    # 1.8.0：「明日赛事」区块开着时，明天也已列过 —— 那就从**后天**起算，
-    # 免得明天被列两遍（用户对「重复」很敏感：「重复没意义」）。
     up_tpl = t.get("daily_upcoming_section") or ""
     if up_tpl.strip() and lookahead_days > 0:
-        _has_tomorrow_block = bool(str(t.get("daily_tomorrow_section") or "").strip())
-        lo, hi = _daily_future_window(now_ts, lookahead_days, 2 if _has_tomorrow_block else 1)
+        lo, hi = _daily_future_window(now_ts, lookahead_days)
         futures = [
             c for c in contests if c.get("startAt") and lo <= c["startAt"] < hi
         ]
@@ -907,51 +890,6 @@ def _append_notices(out: str, t: dict, notices, now_ts: int) -> str:
     lines = _notices.resolve(notices, now_ts)
     block = _notices.block(lines, t.get("daily_notice_divider", "---"))
     return out + block if block else out
-
-
-def _tomorrow_block(t: dict, contests: list[dict], now_ts: int, qk: dict) -> str:
-    """「明日赛事」区块（1.8.0）：接在今天正文后面；没内容就返回空串。
-
-    * 窗口 = 明天的自然日全天（`_tomorrow_window`），不含今天也不含后天；
-    * 明天的比赛不可能「已结束」，但仍走 `is_ended` 过滤 —— 数据源偶尔会给到
-      已经比完的场次，挡一下更稳；
-    * `daily_tomorrow_section` 留空 = 整块关闭（用户可能在配置里改回老样子）；
-    * 明天没比赛时默认**什么都不显示**；想显示就填 `daily_tomorrow_empty`。
-    """
-    tpl = str(t.get("daily_tomorrow_section") or "")
-    if not tpl.strip():
-        return ""
-    lo, hi = _tomorrow_window(now_ts)
-    items = [
-        c
-        for c in contests
-        if c.get("startAt") and lo <= c["startAt"] < hi and not is_ended(c, now_ts)
-    ]
-    if not items:
-        empty = str(t.get("daily_tomorrow_empty") or "").strip()
-        if not empty:
-            return ""
-        return "\n\n" + _safe_format(empty, date=_dt(now_ts).strftime("%Y-%m-%d"), count=0, **qk)
-    items.sort(key=lambda x: x["startAt"])
-    emoji_map = t.get("platform_emoji") or PLATFORM_EMOJI
-    rows = [
-        _render_item(
-            t,
-            "daily_tomorrow_item",
-            c,
-            now_ts,
-            {"emoji": emoji_map.get(c.get("source", ""), "⚪")},
-        )
-        for c in items
-    ]
-    return "\n\n" + _safe_format(
-        _with_items(tpl),
-        platform="",
-        count=len(items),
-        items="\n".join(rows),
-        days=1,
-        **qk,
-    )
 
 
 def _append_quote(out: str, t: dict, qk: dict, now_ts: int) -> str:

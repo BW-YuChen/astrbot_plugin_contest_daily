@@ -2,7 +2,7 @@ name: astrbot_plugin_contest_daily
 display_name: 竞赛日报
 desc: 自动抓取 Codeforces / 牛客赛程，定时推送到 QQ 群，并在赛前 15 分钟提醒。支持群订阅、/日报 /赛程 手动查询、/cf /nk 战绩卡片、日报名言彩蛋（9 类 591 条，面板可逐条屏蔽 / 新增）与日报附加通知（按日期范围自动附在日报末尾，多条逐行）。日报到点即更新：结束的比赛从正文消失、进行中的标注「>正在进行中<」（归属天按开赛时刻认定）；「今日比赛已经全部结束啦」只在手动 /日报 时出现。
 short_desc: CF/牛客赛程日报 + 赛前提醒 + 战绩查询 + 名言库 + 附加通知
-version: 1.8.8
+version: 1.8.9
 author: Firefly_IV
 repo: https://github.com/BW-YuChen/astrbot_plugin_contest_daily
 support_platforms:

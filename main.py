@@ -820,13 +820,10 @@ class ContestDailyPlugin(Star):
         "daily_section",
         "daily_item",
         "daily_empty",
-        # 1.8.0：比赛到点后从日报消失，全结束换成 daily_empty_done；正在进行的补 running_tag；
-        # 正文后面接「明日赛事」
+        # 1.8.0：比赛到点后从日报消失，全结束换成 daily_empty_done；正在进行的补 running_tag
+        # （1.8.9 移除了「明日赛事」daily_tomorrow_*，未来赛程统一走 daily_upcoming_*）
         "daily_empty_done",
         "running_tag",
-        "daily_tomorrow_section",
-        "daily_tomorrow_item",
-        "daily_tomorrow_empty",
         "daily_upcoming_section",
         "daily_upcoming_item",
         "upcoming_title",
