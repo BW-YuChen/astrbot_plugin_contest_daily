@@ -272,25 +272,25 @@
     "description": "语义兜底：规则没命中时交给大模型判断",
     "type": "bool",
     "default": false,
-    "hint": "默认关。开启后，只有本地规则（关键词 + 分词门槛）**一个都没命中**时才调用一次大模型，判断这句话是不是在说表里某一行（同义词、简称、别名、口语说法都算）。规则命中不调模型，不产生费用与延迟。需要下面三项配好才生效。"
+    "hint": "默认关。开启后，只有本地规则（关键词 + 分词门槛）**一个都没命中**时才调用一次大模型，判断这句话是不是在说表里某一行（同义词、简称、别名、口语说法都算）。规则命中不调模型，不产生费用与延迟。配好接口 + Key 后生效。"
   },
   "keyword_llm_base_url": {
     "description": "语义兜底：接口地址（OpenAI 兼容）",
     "type": "string",
-    "default": "https://api.openai.com/v1",
-    "hint": "填到 /v1 为止即可（粘贴完整的 /chat/completions 也会自动去掉）。DeepSeek：https://api.deepseek.com/v1；通义：https://dashscope.aliyuncs.com/compatible-mode/v1；Kimi：https://api.moonshot.cn/v1；智谱：https://open.bigmodel.cn/api/paas/v4；本地 Ollama：http://127.0.0.1:11434/v1。只接受 http/https。"
+    "default": "https://api.deepseek.com",
+    "hint": "预设地址可直接留空用默认的 DeepSeek。面板 ⑦ 区能一键选供应商（DeepSeek / 通义 / Kimi / 智谱 / 硅基流动 / 火山方舟 / OpenAI / 本地 Ollama），选完只差填 Key。填到 /v1 为止即可，粘完整的 /chat/completions 会自动去掉。只接受 http/https。"
   },
   "keyword_llm_api_key": {
     "description": "语义兜底：API Key",
     "type": "string",
     "default": "",
-    "hint": "对应接口的密钥（如 sk-...）。留空 = 不调用模型。⚠️ 以明文存在 AstrBot 插件配置里，面板只显示掩码；建议用单独签发的、有额度上限的 key，不要复用主账号的。"
+    "hint": "对应接口的密钥（如 sk-...）。留空 = 不调用模型；选本地 Ollama 这类地址时可以不填。⚠️ 以明文存在 AstrBot 插件配置里，面板只显示掩码；建议用单独签发的、有额度上限的 key，不要复用主账号的。"
   },
   "keyword_llm_model": {
     "description": "语义兜底：模型名",
     "type": "string",
-    "default": "gpt-4o-mini",
-    "hint": "要和上面接口匹配，例如 deepseek-chat、qwen-plus、moonshot-v1-8k、glm-4-flash、qwen2.5:7b（本地）。只要回一个行号，小模型足够。"
+    "default": "deepseek-v4-flash",
+    "hint": "要和上面接口匹配。不知道填什么就点面板上的「拉取模型」——它会问接口要一份当前账号能用的模型名。只要回一个行号，小模型/快模型足够。"
   },
   "keyword_llm_timeout": {
     "description": "语义兜底：超时（秒）",

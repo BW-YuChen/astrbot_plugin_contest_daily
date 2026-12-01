@@ -20,7 +20,8 @@
 - **关键词自动回复** —— 群里出现关键词就回预设内容：一个回答可挂多个关键词、**关键词不得重复**；
   群指令 `/关键词` 增删改查，或面板 ⑦ 区 / 配置页表格维护（前提：机器人能收到群里的**普通消息**）。
 - **关键词语义兜底（可选，默认关）** —— 本地规则一个都没命中时，才让大模型判断这句话是不是在说表里某一行
-  （同义词、简称、口语说法都算）；支持任意 OpenAI 兼容接口，面板里填 Key 即可，失败只当没命中。
+  （同义词、简称、口语说法都算）。面板内置 DeepSeek / 通义 / Kimi / 智谱 / 硅基流动 / 火山方舟 / OpenAI /
+  本地 Ollama 预设，选一家、填个 Key 就能跑；还能一键拉取该账号可用的模型。失败只当没命中。
 
 ## 安装
 
@@ -52,6 +53,7 @@ git clone https://github.com/BW-YuChen/astrbot_plugin_contest_daily.git
 
 | 版本        | 变化                                                          |
 | --------- | ----------------------------------------------------------- |
+| **1.9.4** | 语义兜底的**供应商内置成列表**：选一家只差填 Key（地址、默认模型自动填好），再点「拉取模型」就能从该账号真能用的模型里挑；本地 Ollama 免 Key；顺手修好「推理型模型只吐思考、正文为空」时只说「没有返回内容」的问题 |
 | **1.9.3** | 关键词可选**接入大模型做语义兜底**（默认关）：规则没命中时才问一次模型，接住同义词 / 简称 / 口语说法；支持任意 OpenAI 兼容接口，面板可开关、填 Key、一键测试；密钥只回显掩码，失败只当没命中 |
 | **1.9.2** | 关键词回复加**分词门槛**（默认开）：关键词要作为一个独立的词出现才回，只是更长词的中间几个字不算 —— 短关键词不会再在不相关的句子上误触发；词表内置，零第三方依赖 |
 | **1.9.1** | 关键词回复**改用「暂停」开关**（默认就是生效，配了表就回）；新增 `/关键词 诊断` 与启动自检日志；修正监听器优先级；`/cf` `/nk` `/关键词` 的用法回复砍成「用法 + 一个例子」 |
@@ -173,7 +175,6 @@ git clone https://github.com/BW-YuChen/astrbot_plugin_contest_daily.git
 - 不想要这道门槛就关掉 `keyword_word_gate`（面板上也有开关）。
 
 ### 语义兜底（1.9.3 起，默认关）
-
 规则匹配只认**字面**：表里写「省赛」，群里说「省级比赛」就一个都撞不上。
 打开语义兜底后，**本地规则一个都没命中时**会问一次大模型，让它判断这句话是不是在说
 表里某一行 —— 同义词、简称、别名、口语说法都算。
@@ -200,24 +201,35 @@ git clone https://github.com/BW-YuChen/astrbot_plugin_contest_daily.git
 | 配置项 | 默认 | 说明 |
 | --- | --- | --- |
 | `keyword_llm_enabled` | **关** | 语义兜底总开关 |
-| `keyword_llm_api_key` | 空 | 对应接口的密钥；留空 = 不调用 |
-| `keyword_llm_base_url` | `https://api.openai.com/v1` | OpenAI 兼容接口，填到 `/v1` 为止（粘贴完整的 `/chat/completions` 会自动去掉） |
-| `keyword_llm_model` | `gpt-4o-mini` | 要和接口匹配 |
+| `keyword_llm_api_key` | 空 | 对应接口的密钥；留空 = 不调用（本地 Ollama 不用填） |
+| `keyword_llm_base_url` | `https://api.deepseek.com` | OpenAI 兼容接口，填到 `/v1` 为止（粘贴完整的 `/chat/completions` 会自动去掉） |
+| `keyword_llm_model` | `deepseek-v4-flash` | 要和接口匹配；面板可一键拉取可用模型 |
 | `keyword_llm_timeout` | 8 秒 | 3~60，超时当没命中 |
 
-只要是 OpenAI 兼容的 `/chat/completions` 都能用：
+**最省事的用法**：面板上选一家供应商 → 粘 Key → 点「保存」，地址和模型会自己填好。
+面板内置这些预设（1.9.4 起）：
 
-| 服务 | base_url | 模型名示例 |
+| 供应商 | base_url | 默认模型 |
 | --- | --- | --- |
+| DeepSeek | `https://api.deepseek.com` | `deepseek-v4-flash` |
+| 阿里通义千问（百炼） | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen3-max` |
+| 月之暗面 Kimi | `https://api.moonshot.cn/v1` | `kimi-k2.5` |
+| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | `glm-5` |
+| 硅基流动 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen3-8B` |
+| 火山方舟（豆包） | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-2.0-lite-32k` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
-| 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
-| Kimi | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` |
-| 智谱 | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` |
-| 本地 Ollama | `http://127.0.0.1:11434/v1` | `qwen2.5:7b` |
+| 本地 Ollama / vLLM | `http://127.0.0.1:11434/v1` | `qwen3:8b` |
 
-面板上有「**测试模型**」：拿一句话真打一次接口，直接告诉你「命中第几行 / 不相关」，
+预设只是**起手式**：模型名是最善变的东西，所以面板上还有个「**拉取模型**」——
+它直接问接口 `GET {base}/models` 要一份这个账号现在真能用的名字，拉回来进候选框，
+不用照着文档抄。服务端没实现这个接口（404）时会提示你手填，不影响使用。
+
+中转站、自建网关选「自定义」，把地址填到 `/v1` 为止即可 —— 只要是 OpenAI 兼容的
+`/chat/completions` 都能用。
+
+面板上还有「**测试模型**」：拿一句话真打一次接口，直接告诉你「命中第几行 / 不相关」，
 不用先去群里试。测试用的是**面板上当前填的值**，不点「保存」不会落盘。
+`/关键词 诊断` 也会写出当前是哪家、哪个模型、密钥掩码与超时。
 
 > ⚠️ 密钥以**明文**存在 AstrBot 的插件配置里（面板只显示掩码，不回传原文）。
 > 建议单独签一个有额度上限的 key，不要复用主账号的。
@@ -269,9 +281,9 @@ git clone https://github.com/BW-YuChen/astrbot_plugin_contest_daily.git
 | `keyword_reply_cooldown` | 30 秒 | 同一会话同一个词的冷却，0 = 不冷却（不推荐） |
 | `keyword_reply_stop_llm` | 开 | 命中后拦下大模型，避免同一句话被答两遍 |
 | `keyword_llm_enabled` | **关** | 语义兜底：本地规则没命中时问一次大模型（详见上一节） |
-| `keyword_llm_api_key` | 空 | 大模型接口的密钥；留空 = 不调用 |
-| `keyword_llm_base_url` | `https://api.openai.com/v1` | OpenAI 兼容接口地址 |
-| `keyword_llm_model` | `gpt-4o-mini` | 模型名 |
+| `keyword_llm_api_key` | 空 | 大模型接口的密钥；留空 = 不调用（本地 Ollama 不用填） |
+| `keyword_llm_base_url` | `https://api.deepseek.com` | OpenAI 兼容接口地址（面板选供应商会自动填） |
+| `keyword_llm_model` | `deepseek-v4-flash` | 模型名（面板可一键拉取可用模型） |
 | `keyword_llm_timeout` | 8 秒 | 调用超时，3~60 |
 
 ### 为什么不回？按这个顺序查
@@ -290,6 +302,8 @@ git clone https://github.com/BW-YuChen/astrbot_plugin_contest_daily.git
 | 句子里明明有这几个字却不回 | 分词门槛挡住了：它只是某个更长词的中间几个字 | `/关键词 试 <那句话>` 看是否命中；确实要「只要出现就回」就关掉 `keyword_word_gate` |
 | 换个说法就不回了 | 规则只认字面 | 把常见说法补进同一行的关键词里；或开语义兜底（`keyword_llm_enabled`） |
 | 开了语义兜底还是不回 | 没填 API Key / 接口不通 / 同一会话 5 秒内已经问过一次 | `/关键词 诊断` 看「语义兜底」与「语义兜底调用」两行，原因写在那里 |
+| 测试模型报「模型把输出额度全花在思考上」 | 选的是推理型模型，思考过程吃掉了全部输出 | 换成普通对话模型（如 `deepseek-v4-flash`），或选预设里标了「快」的那档 |
+| 拉取模型报 404 | 这家接口没实现 `GET /models` | 手动把模型名填进去即可，不影响调用 |
 
 ## 权限控制
 

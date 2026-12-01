@@ -1322,8 +1322,10 @@ class ContestDailyPlugin(Star):
             "stopLlm": self._keyword_stop_llm(),
             "wordGate": self._keyword_word_gate(),
             "segmenter": keyword_lib.gate_status(),
-            # 语义兜底（1.9.3）：**不返回密钥原文**，只给掩码与「能不能用」
+            # 语义兜底（1.9.3）：**不返回密钥原文**，只给掩码与「能不能用」；
+            # 1.9.4 起连"预设有哪几家"一起带上，面板选完供应商就只差填 Key 了
             "llm": self._keyword_llm_state(),
+            "llmProviders": kwllm_lib.provider_list(),
             "items": items,
             "rows": len(rows),
             "problems": [{"row": i, "why": why} for i, why in info.get("problems") or []],
@@ -2313,7 +2315,8 @@ class ContestDailyPlugin(Star):
                     )
                 elif llm.get("enabled"):
                     logger.info(
-                        f"[contest_daily] 语义兜底已就绪：{llm.get('model')} @ {llm.get('baseUrl')}"
+                        f"[contest_daily] 语义兜底已就绪：{llm.get('providerName')} / "
+                        f"{llm.get('model')} @ {llm.get('baseUrl')}"
                     )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[contest_daily] 关键词预检跳过: {type(e).__name__}: {e}")
@@ -3411,8 +3414,54 @@ class ContestDailyPlugin(Star):
             elif not state.get("ready"):
                 msg = "已开启语义兜底，但还缺 API Key —— 填上之后才会真正调用"
             else:
-                msg = f"语义兜底已就绪：{state.get('model')} @ {state.get('baseUrl')}"
+                msg = (
+                    f"语义兜底已就绪：{state.get('providerName')} / {state.get('model')}"
+                    f" @ {state.get('baseUrl')}"
+                )
             return _jresp({"ok": True, "message": msg, "keywords": panel, "llm": state})
+
+        if action in ("llm_models", "拉取模型", "模型列表", "models"):
+            # 「预设里的模型名过期了」是这类集成的日常：让用户直接问接口要真名单。
+            # 不落盘，只回一份清单 —— 选中哪个由前端填进输入框，再点保存。
+            cfg = self._keyword_llm_cfg()
+            # 面板上还没保存的地址 / 超时 / 密钥优先：换供应商后可以直接点「拉取模型」
+            base = params.get("baseUrl")
+            if isinstance(base, str) and base.strip():
+                cfg["baseUrl"] = base.strip()
+            if params.get("timeout") not in (None, ""):
+                cfg["timeout"] = params.get("timeout")
+            tmp_key = params.get("apiKey")
+            if isinstance(tmp_key, str) and tmp_key.strip() and tmp_key.strip() != "__clear__":
+                cfg["apiKey"] = tmp_key.strip()
+
+            try:
+                names = await asyncio.to_thread(kwllm_lib.list_models, cfg)
+            except kwllm_lib.LLMError as e:
+                return _jresp(
+                    {
+                        "ok": False,
+                        "message": f"没拉到模型列表：{e}",
+                        "models": [],
+                        "llm": self._keyword_llm_state(),
+                    }
+                )
+            except Exception as e:  # noqa: BLE001 意外也只当成「这次拉不到」
+                return _jresp(
+                    {
+                        "ok": False,
+                        "message": f"没拉到模型列表：{type(e).__name__}: {e}",
+                        "models": [],
+                        "llm": self._keyword_llm_state(),
+                    }
+                )
+            return _jresp(
+                {
+                    "ok": True,
+                    "message": f"这个账号能用 {len(names)} 个模型，选一个再点保存",
+                    "models": names,
+                    "llm": self._keyword_llm_state(),
+                }
+            )
 
         if action in ("llm_test", "模型测试"):
             text = str(params.get("text") or "").strip()
@@ -3461,17 +3510,20 @@ class ContestDailyPlugin(Star):
                     "reply": (res.get("row") or {}).get("reply") or "",
                     "answer": res.get("answer") or "",
                     "reason": res.get("reason") or "",
+                    "error": bool(res.get("error")),
                     "ms": int(res.get("ms") or 0),
                 },
             }
             if idx is None:
-                msg = f"模型判定：不相关（{res.get('ms', 0)} ms）"
-                if res.get("reason"):
-                    msg += f"\n原因：{res['reason']}"
-                # `error=True` 表示这次根本没跑通（没 key / 连不上 / 接口报错），
-                # 不能算「测试成功」—— 否则用户会以为「通了，只是这句不相关」。
-                out["ok"] = not res.get("error")
-                out["message"] = msg
+                # `error=True` 表示这次根本没跑通（没 key / 连不上 / 接口报错 / 模型
+                # 只吐了思考），不能写「模型判定：不相关」—— 用户会以为整条链路是通的。
+                if res.get("error"):
+                    out["ok"] = False
+                    out["message"] = (
+                        f"调用失败（{res.get('ms', 0)} ms）：{res.get('reason') or '未知原因'}"
+                    )
+                    return _jresp(out)
+                out["message"] = f"模型判定：不相关（{res.get('ms', 0)} ms）"
                 return _jresp(out)
             out["message"] = (
                 f"模型判定：命中第 {int(idx) + 1} 行【{(res.get('row') or {}).get('keywords')}】"
@@ -3483,7 +3535,7 @@ class ContestDailyPlugin(Star):
             return _jresp(
                 {
                     "ok": False,
-                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / gate / llm_save / llm_test / test）",
+                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / gate / llm_save / llm_test / llm_models / test）",
                     "keywords": panel,
                 }
             )
@@ -4324,9 +4376,10 @@ class ContestDailyPlugin(Star):
                 return "关闭（不调用任何模型）"
             if not s.get("ready"):
                 return "已开启，但还没填 API Key —— 不会调用"
+            key_part = f"密钥 {s.get('keyMask')}" if s.get("needsKey") else "无需密钥"
             return (
-                f"{s.get('model')} @ {s.get('baseUrl')}"
-                f"（密钥 {s.get('keyMask') or '(空)'}，超时 {s.get('timeout')}s）"
+                f"{s.get('providerName')} / {s.get('model')} @ {s.get('baseUrl')}"
+                f"（{key_part}，超时 {s.get('timeout')}s）"
             )
 
         def _brief(text: str, n: int = 40) -> str:

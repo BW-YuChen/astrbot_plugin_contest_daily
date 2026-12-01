@@ -95,10 +95,14 @@ const els = {
   // 语义兜底（1.9.3）
   kwLlm: $("kw-llm"),
   kwLlmHint: $("kw-llm-hint"),
+  kwLlmProvider: $("kw-llm-provider"),
+  kwLlmKeyLink: $("kw-llm-keylink"),
   kwLlmBase: $("kw-llm-base"),
   kwLlmModel: $("kw-llm-model"),
+  kwLlmModels: $("kw-llm-models"),
   kwLlmTimeout: $("kw-llm-timeout"),
   kwLlmKey: $("kw-llm-key"),
+  btnKwLlmModels: $("btn-kw-llm-models"),
   btnKwLlmClear: $("btn-kw-llm-clear"),
   btnKwLlmSave: $("btn-kw-llm-save"),
   btnKwLlmTest: $("btn-kw-llm-test"),
@@ -122,12 +126,18 @@ const state = {
   keywords: {
     enabled: false, paused: false, cooldown: 30, items: [], problems: [],
     wordGate: true, segmenter: {},
-    llm: { enabled: false, ready: false, why: "", baseUrl: "", model: "", keyMask: "", timeout: 8 },
+    llm: {
+      enabled: false, ready: false, why: "", baseUrl: "", model: "", keyMask: "",
+      timeout: 8, provider: "custom", providerName: "自定义", needsKey: true,
+    },
+    llmProviders: [],
     maxRows: 50, maxKeywords: 10, maxKeywordLen: 30, maxReplyLen: 500, platformHint: "",
   },
   kwDraft: [],
   // 语义兜底的三个输入框被用户改过没有 —— 改过就别用服务端数据覆盖
   llmDirty: false,
+  // 「拉取模型」拿回来的模型名（只用于输入框的候选，不落盘）
+  llmModels: [],
 };
 
 /** 后端若返回 {status:"ok", data:{...}}，bridge 会自动拆包；这里对两种形态都兼容。 */
@@ -1025,33 +1035,124 @@ function setField(node, value) {
   if (node.value !== v) node.value = v;
 }
 
+/** 供应商下拉：选项来自服务端预设，选一个就把地址与默认模型填好。 */
+function renderLlmProviders(selected) {
+  const sel = els.kwLlmProvider;
+  const list = (state.keywords && state.keywords.llmProviders) || [];
+  if (!sel) return list;
+  const want = String(selected || sel.value || "");
+  sel.textContent = "";
+  list.forEach((p) => {
+    const o = document.createElement("option");
+    o.value = String((p && p.id) || "");
+    o.textContent = String((p && p.name) || (p && p.id) || "");
+    sel.appendChild(o);
+  });
+  if (want && list.some((p) => p && p.id === want)) sel.value = want;
+  return list;
+}
+
+function findProvider(pid) {
+  const list = (state.keywords && state.keywords.llmProviders) || [];
+  return list.find((p) => p && p.id === pid) || null;
+}
+
+/** 把候选模型灌进 datalist：输入框可以直接选，也能手打别的。 */
+function fillModelOptions(names) {
+  state.llmModels = Array.isArray(names) ? names.slice() : [];
+  const dl = els.kwLlmModels;
+  if (!dl) return;
+  dl.textContent = "";
+  state.llmModels.forEach((n) => {
+    const o = document.createElement("option");
+    o.value = String(n);
+    dl.appendChild(o);
+  });
+}
+
+/** 「去哪儿申请 Key」那一句（有的供应商不需要，比如本地 Ollama）。 */
+function renderLlmKeyLink(p) {
+  const a = els.kwLlmKeyLink;
+  if (!a) return;
+  const url = String((p && p.keyUrl) || "");
+  const note = String((p && p.note) || "");
+  if (!url) {
+    a.textContent = note;
+    a.removeAttribute("href");
+    a.title = "";
+    a.style.display = note ? "" : "none";
+    return;
+  }
+  a.href = url;
+  a.textContent = "去申请 Key →";
+  a.title = note;
+  a.style.display = "";
+}
+
+/**
+ * 换供应商：只填地址 + 默认模型（+ 候选模型），**不自动保存** —— 用户还要粘 Key，
+ * 一起点保存才落盘。选「自定义」时不动已有地址，方便在中转站地址上手改。
+ */
+function applyLlmProvider(pid) {
+  const p = findProvider(pid);
+  if (!p) return;
+  const base = String(p.baseUrl || "");
+  if (base && els.kwLlmBase) els.kwLlmBase.value = base;
+  const models = Array.isArray(p.models) ? p.models : [];
+  if (models.length && els.kwLlmModel) els.kwLlmModel.value = String(models[0]);
+  fillModelOptions(models);
+  state.llmDirty = true;
+  renderLlmKeyLink(p);
+  renderLlmHint();
+}
+
+/** 本地推理服务（Ollama / vLLM）不需要 Key —— 判断口径与服务端 needs_key 一致。 */
+function isLocalBase(url) {
+  const s = String(url || "").trim().toLowerCase();
+  return /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|host\.docker\.internal)/.test(s);
+}
+
 function renderLlmHint() {
   const kw = state.keywords || {};
   const llm = kw.llm || {};
   if (els.kwLlm) els.kwLlm.checked = !!llm.enabled;
   if (!state.llmDirty) {
+    renderLlmProviders(llm.provider);
     setField(els.kwLlmBase, llm.baseUrl || "");
     setField(els.kwLlmModel, llm.model || "");
     setField(els.kwLlmTimeout, llm.timeout || "");
+    renderLlmKeyLink(findProvider(llm.provider));
   }
+  // 「要不要 Key」看的是**当前输入框里的地址**：刚把供应商换成 Ollama、还没保存时，
+  // 也该立刻告诉用户「本地不用填 Key」，而不是等他保存完才改口。
+  const baseNow = (els.kwLlmBase && els.kwLlmBase.value) || llm.baseUrl || "";
+  const localNow = isLocalBase(baseNow);
   if (els.kwLlmKey) {
     // 密钥永不回填（服务端也只给掩码），只改 placeholder 告诉用户当前状态
     els.kwLlmKey.value = "";
-    els.kwLlmKey.placeholder = llm.hasKey
-      ? `已保存 ${llm.keyMask || "(已设置)"}（留空 = 不修改）`
-      : "API Key（还没填）";
+    if (llm.hasKey) {
+      els.kwLlmKey.placeholder = `已保存 ${llm.keyMask || "(已设置)"}（留空 = 不修改）`;
+    } else if (localNow) {
+      els.kwLlmKey.placeholder = "本地服务不用填 Key";
+    } else {
+      els.kwLlmKey.placeholder = "API Key（还没填）";
+    }
   }
   if (!els.kwLlmHint) return;
   let text = "";
   if (!llm.enabled) {
     text = "已关闭：关键词只按本地规则匹配，不调用任何模型。";
-  } else if (!llm.ready) {
+  } else if (!llm.ready && !localNow) {
     text = "已开启，但还没填 API Key —— 现在不会调用模型。填上并保存后立刻生效。";
+  } else if (!llm.ready && localNow) {
+    text = "本地地址不用填 Key —— 点「保存」后生效。";
   } else {
-    text = `已就绪：${llm.model} @ ${llm.baseUrl}（密钥 ${llm.keyMask}，超时 ${llm.timeout} 秒）。只在本地规则没命中时调用。`;
+    const key = llm.needsKey === false || localNow ? "本地无需密钥" : `密钥 ${llm.keyMask}`;
+    const name = llm.providerName || llm.provider || "";
+    text = `已就绪：${name ? name + " / " : ""}${llm.model} @ ${llm.baseUrl}（${key}，超时 ${llm.timeout} 秒）。只在本地规则没命中时调用。`;
   }
   els.kwLlmHint.textContent = text;
-  els.kwLlmHint.classList.toggle("warn-text", !llm.enabled || !llm.ready);
+  els.kwLlmHint.classList.toggle("warn-text", !llm.enabled || (!llm.ready && !localNow));
 }
 
 /** 面板上「语义兜底」这一组字段的当前值（测试用；不走已保存的配置）。 */
@@ -1164,6 +1265,42 @@ async function doKeywordLlmTest() {
   }
 }
 
+async function doKeywordLlmModels() {
+  const btn = els.btnKwLlmModels;
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "拉取中…";
+  }
+  if (els.kwLlmOut) els.kwLlmOut.textContent = "正在问接口要模型列表…";
+  // 用面板上当前这组参数（地址 / 超时 / 刚粘的 Key），不必先保存
+  const body = Object.assign({ action: "llm_models" }, llmFormBody());
+  try {
+    const data = unwrap(await bridge.apiPost("keyword", body));
+    const names = (data && data.models) || [];
+    if (names.length) fillModelOptions(names);
+    let out = (data && data.message) || "";
+    if (names.length) {
+      out += "\n\n" + names.slice(0, 30).join("\n");
+      if (names.length > 30) out += `\n…（共 ${names.length} 个，输入框里可以直接搜）`;
+      out += "\n\n选中一个填进上面的模型框，再点保存。";
+    }
+    if (els.kwLlmOut) els.kwLlmOut.textContent = out.trim();
+    if (!data || data.ok === false) {
+      bannerIn(els.kwBanner, "err", (data && data.message) || "拉取失败");
+    } else {
+      bannerIn(els.kwBanner, "ok", (data && data.message) || "已拉取模型列表");
+    }
+  } catch (e) {
+    if (els.kwLlmOut) els.kwLlmOut.textContent = "拉取失败：" + errText(e);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+}
+
 function renderKwStatus() {
   if (!els.kwStatus) return;
   const kw = state.keywords || {};
@@ -1192,6 +1329,8 @@ function applyKeywords(data, onlyHeader) {
     llm: (data.llm && typeof data.llm === "object")
       ? data.llm
       : { enabled: false, ready: false, why: "", baseUrl: "", model: "", keyMask: "", timeout: 8 },
+    // 供应商预设：服务端是唯一事实来源（地址、默认模型、去哪申请 Key 都在那儿）
+    llmProviders: Array.isArray(data.llmProviders) ? data.llmProviders : [],
     cooldown: Number(data.cooldown || 0),
     items: (data.items || []).map((it) => ({
       keywords: String((it && it.keywords) || ""),
@@ -1652,8 +1791,8 @@ function selectAll(pred) {
      els.btnQuoteReset, els.btnOnlyBlocked,
      els.btnNoticeAdd, els.btnNoticeReload, els.btnNoticeSave,
      els.btnKwAdd, els.btnKwReload, els.btnKwSave, els.btnKwTest,
-     els.btnKwLlmSave, els.btnKwLlmClear, els.btnKwLlmTest,
-     els.kwEnabled, els.kwLlm].forEach((b) => {
+     els.btnKwLlmSave, els.btnKwLlmClear, els.btnKwLlmTest, els.btnKwLlmModels,
+     els.kwEnabled, els.kwLlm, els.kwLlmProvider].forEach((b) => {
       if (b) b.disabled = true;
     });
     return;
@@ -1703,6 +1842,14 @@ function selectAll(pred) {
   if (els.kwGate) els.kwGate.addEventListener("change", doKeywordGate);
   // 语义兜底（1.9.3）：开关直接落盘（与其他两个开关一致），字段改动用「保存」
   if (els.kwLlm) els.kwLlm.addEventListener("change", doKeywordLlmSave);
+  if (els.kwLlmProvider) {
+    els.kwLlmProvider.addEventListener("change", () => applyLlmProvider(els.kwLlmProvider.value));
+  }
+  if (els.btnKwLlmModels) els.btnKwLlmModels.addEventListener("click", doKeywordLlmModels);
+  // 手改过就别让轮询把正在填的内容冲掉（否则换完供应商、还没保存就被覆盖回去）
+  [els.kwLlmBase, els.kwLlmModel, els.kwLlmTimeout].forEach((n) => {
+    if (n) n.addEventListener("input", () => { state.llmDirty = true; });
+  });
   if (els.btnKwLlmSave) els.btnKwLlmSave.addEventListener("click", doKeywordLlmSave);
   if (els.btnKwLlmClear) els.btnKwLlmClear.addEventListener("click", doKeywordLlmClear);
   if (els.btnKwLlmTest) els.btnKwLlmTest.addEventListener("click", doKeywordLlmTest);

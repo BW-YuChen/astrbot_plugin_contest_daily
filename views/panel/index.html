@@ -596,14 +596,18 @@
         <div class="hint" id="kw-llm-hint" style="margin:6px 0 8px"></div>
         <div class="toolbar">
           <label class="switch"><input type="checkbox" id="kw-llm" /> 开启语义兜底</label>
+          <select id="kw-llm-provider" style="flex:0 1 200px" title="选一家，地址和模型自动填好"></select>
+          <a id="kw-llm-keylink" class="hint" style="margin:0" target="_blank" rel="noopener"></a>
         </div>
         <div class="toolbar">
-          <input id="kw-llm-base" class="new-input" type="text" style="flex:1 1 260px"
-                 placeholder="https://api.openai.com/v1" />
-          <input id="kw-llm-model" class="new-input" type="text" style="flex:0 1 170px"
-                 placeholder="gpt-4o-mini" />
+          <input id="kw-llm-base" class="new-input" type="text" style="flex:1 1 240px"
+                 placeholder="https://api.deepseek.com" />
+          <input id="kw-llm-model" class="new-input" type="text" list="kw-llm-models"
+                 style="flex:0 1 170px" placeholder="deepseek-v4-flash" />
+          <datalist id="kw-llm-models"></datalist>
+          <button class="mini" id="btn-kw-llm-models">拉取模型</button>
           <input id="kw-llm-timeout" class="new-input" type="number" min="3" max="60"
-                 style="flex:0 1 88px" placeholder="8 秒" />
+                 style="flex:0 1 80px" placeholder="8 秒" />
         </div>
         <div class="toolbar">
           <input id="kw-llm-key" class="new-input" type="password" autocomplete="new-password"

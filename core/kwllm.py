@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-竞赛日报 · 关键词语义兜底（1.9.3）
+竞赛日报 · 关键词语义兜底（1.9.3，供应商预设 1.9.4）
 
 规则匹配（`core/keywords.py`）只认字面：表里写的是「省赛」，群里说「省级比赛」就一个
 都撞不上。这个模块在**规则没命中**时问一次大模型，让它判断这句话到底在不在说表里
@@ -30,6 +30,12 @@ DeepSeek、通义、Kimi、智谱、硅基流动，以及本地的 Ollama / vLLM
 给升级路径加单点故障。
 
 配置缺失时的行为：`pick()` 直接返回「还没有填 API Key」，一次网络请求都不发。
+
+内置供应商清单
+
+`PROVIDERS` 里是常见服务的「地址 + 默认模型」，面板选一个就只差填 Key。预设只是
+**起手式**：模型会换名字，所以还提供 `list_models()` 去问接口 `GET {base}/models`
+把当前可用的模型拉回来 —— 用户不必跟着文档抄模型名，也不会因为预设过期而用不了。
 """
 
 from __future__ import annotations
@@ -38,12 +44,13 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # ---------------------------------------------------------------- 默认值
 
-DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_MODEL = "deepseek-v4-flash"
 DEFAULT_TIMEOUT = 8
 
 MIN_TIMEOUT = 3
@@ -51,14 +58,109 @@ MAX_TIMEOUT = 60
 
 # 送进模型的句子最多保留多少字：再长也不是「一句话」了，截断既省 token 也防跑偏
 MAX_TEXT = 300
-# 只要一个行号，给多了纯属浪费（有的服务按 max_tokens 计费）
-MAX_TOKENS = 16
+# 上限给 256 而不是 16：推理型模型（DeepSeek V4 的思考模式、o 系列等）会把额度先花在
+# 思考上，给 16 会**一个字都吐不出来**（finish_reason=length、content 为空）。
+# 非推理模型答一个数字远用不到这么多，多给的额度不会计费。
+MAX_TOKENS = 256
 # 响应体读取上限：正常响应几百字节，读满 64 KB 说明对面不对劲，别把内存吃光
 MAX_BODY = 65536
 # 关键词表最多送多少行（与 keywords.MAX_ROWS 一致；这里不 import，避免循环依赖）
 MAX_ROWS = 50
+# 「拉取可用模型」最多回多少个名字：有的聚合服务一口气几百个，面板放不下也用不着
+MAX_MODELS = 200
 
-USER_AGENT = "astrbot-plugin-contest-daily/1.9.3"
+USER_AGENT = "astrbot-plugin-contest-daily/1.9.4"
+
+# ---------------------------------------------------------------- 供应商预设
+#
+# 只放「地址 + 一个可用的默认模型」。模型名是最善变的东西（一年改好几轮），所以：
+#   * 预设里的模型只是**第一个**候选，用户可以改；
+#   * 面板有「拉取可用模型」按钮，走 `GET {base}/models` 问接口要真名单；
+#   * 拉不到也不影响手填。
+#
+# `extra` 是「这家服务要多带一个字段才听话」，只在地址匹配时合并进请求体。目前只有
+# DeepSeek：V4 系列默认开着思考模式，做行号路由纯属白烧 token，还会把输出额度吃光
+# 导致 content 为空。多带的字段万一被别的版本拒收，`chat()` 会去掉可选字段重试一次。
+#
+# `keyUrl` 只用于面板上那句「去哪儿申请」，不参与请求。
+PROVIDERS: list[dict] = [
+    {
+        "id": "deepseek",
+        "name": "DeepSeek",
+        "baseUrl": "https://api.deepseek.com",
+        "models": ["deepseek-v4-flash", "deepseek-v4-pro", "deepseek-chat"],
+        "keyUrl": "https://platform.deepseek.com/api_keys",
+        "note": "便宜、中文好，默认用快速档；思考模式已关（路由用不上）",
+        "extra": {"thinking": {"type": "disabled"}},
+    },
+    {
+        "id": "dashscope",
+        "name": "阿里通义千问（百炼）",
+        "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "models": ["qwen3-max", "qwen-plus", "qwen-turbo"],
+        "keyUrl": "https://bailian.console.aliyun.com/?tab=model#/api-key",
+        "note": "阿里云百炼，qwen-turbo 最便宜",
+    },
+    {
+        "id": "moonshot",
+        "name": "月之暗面 Kimi",
+        "baseUrl": "https://api.moonshot.cn/v1",
+        "models": ["kimi-k2.5", "moonshot-v1-8k"],
+        "keyUrl": "https://platform.moonshot.cn/console/api-keys",
+        "note": "长文本见长，短句路由也够用",
+    },
+    {
+        "id": "zhipu",
+        "name": "智谱 GLM",
+        "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+        "models": ["glm-5", "glm-4-flash"],
+        "keyUrl": "https://bigmodel.cn/usercenter/apikeys",
+        "note": "glm-4-flash 有免费额度",
+    },
+    {
+        "id": "siliconflow",
+        "name": "硅基流动",
+        "baseUrl": "https://api.siliconflow.cn/v1",
+        "models": ["Qwen/Qwen3-8B", "deepseek-ai/DeepSeek-V3"],
+        "keyUrl": "https://cloud.siliconflow.cn/account/ak",
+        "note": "一个 Key 用多家开源模型，模型名带 /",
+    },
+    {
+        "id": "ark",
+        "name": "火山方舟（豆包）",
+        "baseUrl": "https://ark.cn-beijing.volces.com/api/v3",
+        "models": ["doubao-2.0-lite-32k", "doubao-2.0-pro-256k"],
+        "keyUrl": "https://console.volcengine.com/ark",
+        "note": "要用控制台里的推理接入点或模型 ID",
+    },
+    {
+        "id": "openai",
+        "name": "OpenAI",
+        "baseUrl": "https://api.openai.com/v1",
+        "models": ["gpt-4o-mini", "gpt-4.1-mini"],
+        "keyUrl": "https://platform.openai.com/api-keys",
+        "note": "国内需要自备网络出口",
+    },
+    {
+        "id": "ollama",
+        "name": "本地 Ollama / vLLM",
+        "baseUrl": "http://127.0.0.1:11434/v1",
+        "models": ["qwen3:8b", "qwen2.5:7b"],
+        "keyUrl": "",
+        "note": "本机或内网，不用填 Key；模型名以 ollama list 为准",
+    },
+    {
+        "id": "custom",
+        "name": "自定义（OpenAI 兼容）",
+        "baseUrl": "",
+        "models": [],
+        "keyUrl": "",
+        "note": "中转站 / 自建网关都填这里，地址要到 /v1 为止",
+    },
+]
+
+# 这些主机名不校验 Key：本地推理服务本来就不要鉴权
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
 
 # ---------------------------------------------------------------- 提示词
 #
@@ -81,7 +183,16 @@ _DIGITS = re.compile(r"\d+")
 
 
 class LLMError(Exception):
-    """带一句人话的调用失败。`str(e)` 直接给面板/诊断看，**不含**任何密钥。"""
+    """带一句人话的调用失败。`str(e)` 直接给面板/诊断看，**不含**任何密钥。
+
+    `code` / `detail` 是 HTTP 状态与响应里的原文，只在内部用来判断「要不要去掉
+    可选参数重试」「是不是 404 没有模型列表」，不直接展示给用户。
+    """
+
+    def __init__(self, msg, code: int = 0, detail: str = ""):
+        super().__init__(msg)
+        self.code = int(code or 0)
+        self.detail = detail or ""
 
 
 # ---------------------------------------------------------------- 配置清洗
@@ -119,6 +230,73 @@ def normalize_model(model) -> str:
     return s or DEFAULT_MODEL
 
 
+# ---------------------------------------------------------------- 供应商识别
+
+
+def provider_list() -> list[dict]:
+    """给面板的预设清单。深拷贝：调用方改了也不会污染模块里的常量。"""
+    return [
+        {**p, "models": list(p.get("models") or []), "extra": dict(p.get("extra") or {})}
+        for p in PROVIDERS
+    ]
+
+
+def find_provider(pid) -> dict | None:
+    """按 id 找预设；找不到返回 None。"""
+    s = str(pid or "").strip().lower()
+    for p in PROVIDERS:
+        if p["id"] == s:
+            return p
+    return None
+
+
+def _host(url) -> str:
+    try:
+        return (urllib.parse.urlparse(normalize_base(url)).hostname or "").lower()
+    except Exception:  # noqa: BLE001 地址再怪也不该让状态查询崩
+        return ""
+
+
+def needs_key(baseUrl) -> bool:
+    """这个地址要不要 Key。本地推理服务（Ollama / vLLM）不要，别拦着不让用。"""
+    return _host(baseUrl) not in _LOCAL_HOSTS
+
+
+def _base_key(url) -> str:
+    """比较用的地址指纹：忽略大小写、尾斜杠，以及 `.../v1` 这一层。
+
+    DeepSeek 这类服务的 `https://api.deepseek.com` 与 `.../v1` 是同一个地方，
+    用户按文档抄哪个都该认出是同一家。
+    """
+    s = normalize_base(url).rstrip("/").lower()
+    if s.endswith("/v1"):
+        s = s[: -len("/v1")].rstrip("/")
+    return s
+
+
+def identify(baseUrl) -> str:
+    """把地址对回预设 id；对不上就是 `custom`（中转站、自建网关）。"""
+    key = _base_key(baseUrl)
+    for p in PROVIDERS:
+        if p["id"] == "custom":
+            continue
+        if p.get("baseUrl") and _base_key(p["baseUrl"]) == key:
+            return p["id"]
+    return "custom"
+
+
+def provider_name(baseUrl) -> str:
+    p = find_provider(identify(baseUrl))
+    return str((p or {}).get("name") or "自定义")
+
+
+def provider_extra(baseUrl) -> dict:
+    """这家服务「要多带的字段」。目前只有 DeepSeek 的关思考模式。"""
+    p = find_provider(identify(baseUrl))
+    extra = (p or {}).get("extra") or {}
+    return dict(extra) if isinstance(extra, dict) else {}
+
+
 def mask_key(key) -> str:
     """密钥的展示形态：只留前 3 位和后 4 位，中间固定省略号。
 
@@ -134,16 +312,25 @@ def mask_key(key) -> str:
 
 
 def status(cfg) -> dict:
-    """语义兜底的配置状态（给面板 / 诊断用）。`ready` 表示「现在真能调」。"""
+    """语义兜底的配置状态（给面板 / 诊断用）。`ready` 表示「现在真能调」。
+
+    本地地址（Ollama 之类）不需要 Key，所以 `ready` 不能只看有没有 Key —— 否则
+    选完「本地 Ollama」还会一直提示「还没填 API Key」，白拦一道。
+    """
     cfg = cfg or {}
     key = str(cfg.get("apiKey") or "").strip()
+    base = normalize_base(cfg.get("baseUrl"))
+    need = needs_key(base)
     return {
-        "ready": bool(key),
+        "ready": bool(key) or not need,
         "hasKey": bool(key),
         "keyMask": mask_key(key),
-        "baseUrl": normalize_base(cfg.get("baseUrl")),
+        "baseUrl": base,
         "model": normalize_model(cfg.get("model")),
         "timeout": clamp_timeout(cfg.get("timeout")),
+        "provider": identify(base),
+        "providerName": provider_name(base),
+        "needsKey": need,
     }
 
 
@@ -231,59 +418,80 @@ def _http_detail(err: urllib.error.HTTPError) -> str:
     return msg[:120]
 
 
-def _extract_text(obj) -> str:
-    """从 chat/completions 的响应里取正文，兼容几种常见写法。"""
-    if not isinstance(obj, dict):
-        return ""
-    choices = obj.get("choices")
-    if isinstance(choices, list) and choices:
-        c0 = choices[0]
-        if isinstance(c0, dict):
-            msg = c0.get("message")
-            if isinstance(msg, dict):
-                content = msg.get("content")
-                if isinstance(content, list):  # 少数兼容实现返回分片数组
-                    return "".join(
-                        str(p.get("text") or "") for p in content if isinstance(p, dict)
-                    ).strip()
-                if content is not None:
-                    return str(content).strip()
-            if c0.get("text") is not None:
-                return str(c0["text"]).strip()
-    err = obj.get("error")
-    if isinstance(err, dict) and err.get("message"):
-        raise LLMError(f"接口报错：{str(err['message'])[:120]}")
-    if isinstance(err, str) and err.strip():
-        raise LLMError(f"接口报错：{err.strip()[:120]}")
-    return ""
+def _extract(obj) -> dict:
+    """从 chat/completions 的响应里取正文，顺带说明「为什么没有正文」。
 
-
-def chat(cfg, messages, opener=None) -> str:
-    """发一次 chat/completions，返回模型输出原文。失败抛 `LLMError`。
-
-    `opener` 只为测试而存在（注入一个假的 urlopen）；生产路径永远走 urllib。
-    这里刻意**不**捕获异常 —— 交给 `pick()` 统一收敛成 reason，
-    否则调用方要处理两套错误语义。
+    返回 `{"text", "finish", "reasoning", "why"}`。`text` 为空时 `why` 就是给用户看的
+    那句原因 —— 只说「接口没有返回内容」等于什么都没说：可能是模型在思考（推理型模型
+    把 max_tokens 吃光了）、可能是被审核拦了、也可能是地址填到了别的接口。
     """
-    cfg = cfg or {}
-    key = str(cfg.get("apiKey") or "").strip()
-    if not key:
-        raise LLMError("还没有填 API Key")
-    base = normalize_base(cfg.get("baseUrl"))
-    model = normalize_model(cfg.get("model"))
-    timeout = clamp_timeout(cfg.get("timeout"))
+    out = {"text": "", "finish": "", "reasoning": "", "why": ""}
+    if not isinstance(obj, dict):
+        out["why"] = "接口返回的不是一个 JSON 对象"
+        return out
 
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0,
-        "max_tokens": MAX_TOKENS,
-        "stream": False,
-    }
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(f"{base}/chat/completions", data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", f"Bearer {key}")
+    choices = obj.get("choices")
+    if not (isinstance(choices, list) and choices):
+        err = obj.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            raise LLMError(f"接口报错：{str(err['message'])[:120]}")
+        if isinstance(err, str) and err.strip():
+            raise LLMError(f"接口报错：{err.strip()[:120]}")
+        keys = "、".join(list(obj.keys())[:6]) or "（空）"
+        out["why"] = f"返回里没有 choices，顶层字段是 {keys} —— 地址可能不是 /chat/completions"
+        return out
+
+    c0 = choices[0]
+    if not isinstance(c0, dict):
+        out["why"] = "choices 的格式不认识"
+        return out
+    out["finish"] = str(c0.get("finish_reason") or "")
+    msg = c0.get("message")
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        if isinstance(content, list):  # 少数兼容实现返回分片数组
+            out["text"] = "".join(
+                str(p.get("text") or "") for p in content if isinstance(p, dict)
+            ).strip()
+        elif content is not None:
+            out["text"] = str(content).strip()
+        rc = msg.get("reasoning_content") or msg.get("reasoning")
+        if isinstance(rc, str):
+            out["reasoning"] = rc
+    if not out["text"] and c0.get("text") is not None:
+        out["text"] = str(c0["text"]).strip()
+    if out["text"]:
+        return out
+
+    fin = out["finish"]
+    if fin == "length" and out["reasoning"]:
+        out["why"] = (
+            f"模型把输出额度全花在思考上了（finish_reason=length，思考 "
+            f"{len(out['reasoning'])} 字），正文一个字没留 —— 换成非推理模型即可"
+        )
+    elif fin == "length":
+        out["why"] = "输出被长度截断了（finish_reason=length），正文还没开始就没了"
+    elif fin == "content_filter":
+        out["why"] = "被服务端内容审核拦下了（finish_reason=content_filter）"
+    elif out["reasoning"]:
+        out["why"] = f"只返回了思考过程、没有正文（思考 {len(out['reasoning'])} 字）"
+    elif fin:
+        out["why"] = f"接口没有返回内容（finish_reason={fin}）"
+    else:
+        out["why"] = "接口没有返回内容"
+    return out
+
+
+def _request_json(url, key, timeout, opener=None, payload=None, method="GET"):
+    """发一次请求并把响应解析成 JSON。所有失败都收敛成 `LLMError`。"""
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if key:  # 本地推理服务不要鉴权，没 key 就不带这个头
+        req.add_header("Authorization", f"Bearer {key}")
     req.add_header("User-Agent", USER_AGENT)
 
     op = opener or urllib.request.urlopen
@@ -292,7 +500,9 @@ def chat(cfg, messages, opener=None) -> str:
             raw = resp.read(MAX_BODY)
     except urllib.error.HTTPError as e:
         detail = _http_detail(e)
-        raise LLMError(f"接口返回 {e.code}" + (f"：{detail}" if detail else "")) from None
+        raise LLMError(
+            f"接口返回 {e.code}" + (f"：{detail}" if detail else ""), code=e.code, detail=detail
+        ) from None
     except urllib.error.URLError as e:
         reason = getattr(e, "reason", e)
         if isinstance(reason, TimeoutError) or "timed out" in str(reason):
@@ -308,13 +518,118 @@ def chat(cfg, messages, opener=None) -> str:
     except Exception:  # noqa: BLE001
         raise LLMError("响应无法解码") from None
     try:
-        obj = json.loads(text)
+        return json.loads(text)
     except ValueError:
         raise LLMError(f"接口返回的不是 JSON（{text[:60]!r}）") from None
-    out = _extract_text(obj)
-    if not out:
-        raise LLMError("接口没有返回内容")
-    return out
+
+
+# 出现这些词，说明 400 是「不认识某个可选参数」，去掉可选参数重试就有救
+_OPTIONAL_HINTS = (
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "thinking",
+    "unsupported",
+    "not supported",
+    "unrecognized",
+    "unknown",
+    "invalid parameter",
+    "不支持",
+    "参数",
+    "未知字段",
+)
+
+
+def _optional_field_error(detail) -> bool:
+    d = str(detail or "").lower()
+    if "not exist" in d or "does not exist" in d or "no such model" in d:
+        return False  # 模型名错了，重试也一样
+    return any(h.lower() in d for h in _OPTIONAL_HINTS)
+
+
+def chat(cfg, messages, opener=None) -> str:
+    """发一次 chat/completions，返回模型输出原文。失败抛 `LLMError`。
+
+    `opener` 只为测试而存在（注入一个假的 urlopen）；生产路径永远走 urllib。
+    这里刻意**不**捕获异常 —— 交给 `pick()` 统一收敛成 reason，
+    否则调用方要处理两套错误语义。
+    """
+    cfg = cfg or {}
+    key = str(cfg.get("apiKey") or "").strip()
+    base = normalize_base(cfg.get("baseUrl"))
+    if needs_key(base) and not key:
+        raise LLMError("还没有填 API Key")
+    model = normalize_model(cfg.get("model"))
+    timeout = clamp_timeout(cfg.get("timeout"))
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": MAX_TOKENS,
+        "stream": False,
+    }
+    payload.update(provider_extra(base))  # 例如 DeepSeek 的关思考模式
+    # 兜底请求体：只留三个任何兼容实现都认的字段。
+    # OpenAI 的 o / gpt-5 系列不认 max_tokens 与 temperature，部分中转站不认厂商
+    # 私有字段 —— 它们会直接 400。用户填个 Key 就该能跑，不该因为「多了个它不认识
+    # 的字段」而卡住，所以去掉可选参数再试一次。
+    lean = {"model": model, "messages": messages, "stream": False}
+
+    url = f"{base}/chat/completions"
+    try:
+        obj = _request_json(url, key, timeout, opener=opener, payload=payload, method="POST")
+    except LLMError as e:
+        if e.code in (400, 422) and _optional_field_error(e.detail):
+            obj = _request_json(url, key, timeout, opener=opener, payload=lean, method="POST")
+        else:
+            raise
+
+    res = _extract(obj)
+    if not res["text"]:
+        raise LLMError(res["why"] or "接口没有返回内容")
+    return res["text"]
+
+
+def list_models(cfg, opener=None) -> list[str]:
+    """问接口要一份「这个账号现在能用哪些模型」（`GET {base}/models`）。
+
+    预设里的模型名是最容易过期的东西，所以让用户直接问接口要真名单：
+    面板上点一下就能从下拉里选，不用照着文档抄。不是所有兼容实现都实现了
+    这个接口（404 很常见），拿不到就抛 `LLMError`，提示手动填即可。
+    """
+    cfg = cfg or {}
+    key = str(cfg.get("apiKey") or "").strip()
+    base = normalize_base(cfg.get("baseUrl"))
+    if needs_key(base) and not key:
+        raise LLMError("还没有填 API Key")
+    timeout = clamp_timeout(cfg.get("timeout"))
+
+    try:
+        obj = _request_json(f"{base}/models", key, timeout, opener=opener)
+    except LLMError as e:
+        if e.code == 404:
+            raise LLMError("这个接口不提供模型列表（404），直接把模型名填进去就行") from None
+        if e.code in (401, 403):
+            raise LLMError(f"Key 没通过校验（{e.code}）—— 确认是这个服务商的 Key") from None
+        raise
+
+    data = obj.get("data") if isinstance(obj, dict) else None
+    if not isinstance(data, list) and isinstance(obj, dict):
+        data = obj.get("models")  # Ollama 原生形态
+    names: list[str] = []
+    for it in data or []:
+        if isinstance(it, dict):
+            n = it.get("id") or it.get("name") or it.get("model")
+        else:
+            n = it
+        n = str(n or "").strip()
+        if n:
+            names.append(n)
+    names = sorted(set(names))
+    if not names:
+        raise LLMError("接口没返回任何模型名（账号可能还没开通模型）")
+    return names[:MAX_MODELS]
 
 
 # ---------------------------------------------------------------- 对外入口
@@ -349,7 +664,7 @@ def pick(text, rows, cfg, opener=None) -> dict:
         out["reason"] = "待判断的文本是空的"
         out["error"] = True
         return out
-    if not str((cfg or {}).get("apiKey") or "").strip():
+    if needs_key((cfg or {}).get("baseUrl")) and not str((cfg or {}).get("apiKey") or "").strip():
         out["reason"] = "还没有填 API Key"
         out["error"] = True
         return out
