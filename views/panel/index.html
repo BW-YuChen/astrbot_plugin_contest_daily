@@ -342,6 +342,71 @@
         input.notice-text { flex: 1 1 150px; }
       }
 
+      /* ---------- 关键词回复（1.9.0，复用通知行的视觉语言） ---------- */
+      .kw-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        padding: 8px 0;
+        border-bottom: 1px dashed var(--border);
+      }
+
+      .kw-row:last-child { border-bottom: none; }
+
+      .kw-row .nidx {
+        color: var(--muted);
+        font-size: 12px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        flex: none;
+        width: 16px;
+      }
+
+      input.kw-keywords, input.kw-reply {
+        font: inherit;
+        font-size: 13px;
+        padding: 5px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--field);
+        color: var(--text);
+        min-width: 0;
+      }
+
+      select.kw-mode {
+        font: inherit;
+        font-size: 12.5px;
+        padding: 4px 4px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--field);
+        color: var(--text);
+        flex: none;
+        width: 58px;
+        cursor: pointer;
+      }
+
+      select.kw-mode:focus { outline: 1px solid var(--primary); }
+
+      input.kw-keywords { flex: 1 1 200px; }
+      input.kw-reply { flex: 2 1 300px; }
+      input.kw-keywords:focus, input.kw-reply:focus { outline: 1px solid var(--primary); }
+      /* 重复的关键词当场标红：不用等服务端拒绝才知道 */
+      input.kw-keywords.dup { border-color: var(--bad-fg); outline: 1px solid var(--bad-fg); }
+
+      .switch {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 13px;
+        color: var(--text);
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .switch input { width: 15px; height: 15px; cursor: pointer; }
+
       .npreview {
         margin-top: 10px;
         padding-top: 10px;
@@ -491,6 +556,42 @@
       <div class="npreview">
         <div class="label" id="notice-preview-title">今天这条日报的结尾预览</div>
         <pre id="notice-preview" class="preview"></pre>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>⑦ 关键词回复 <span class="label" id="keyword-hint"></span></h2>
+      <div class="hint">
+        群里出现关键词就自动回一句预设内容。<b>一行 = 若干个关键词 + 一个回答</b>
+        （多个关键词共用一个回答）；<b>同一个关键词不能出现在两行</b>，保存时会直接拒绝并指出是哪两行重复。<br />
+        每行开头选<b>逻辑关系</b>：<b>或</b>（默认）= 任一个词出现就回，例如「学分 或 绩点」；
+        <b>与</b> = 所有词<b>都</b>出现才回，例如「新生赛 <b>与</b> 地点 → 在 101 教室」，
+        这样问「新生赛什么时候」不会被误答。回答里可以直接写 emoji 😀🎉，原样发出去。<br />
+        一条消息最多回一次，多行同时命中时取<b>表格最靠前</b>的那行。<br />
+        ⚠️ <b>前提</b>：机器人要能收到群里的<b>普通消息</b>。QQ 官方机器人默认只把「@机器人」的消息
+        交给适配器，需在开放平台申请「群聊消息」权限；协议端（NapCat / aiocqhttp）默认收全部群消息。
+        收不到消息时本功能不会报错，只是永远不触发。<br />
+        也可以直接在群里发：<code>/关键词 加 牛客,nowcoder = 回答</code>（需管理员权限），
+        两边改的是<b>同一份</b> <code>keyword_replies</code> 配置。
+      </div>
+      <div class="toolbar">
+        <label class="switch"><input type="checkbox" id="kw-enabled" /> 开启关键词回复</label>
+        <button class="mini" id="btn-kw-add">加一行</button>
+        <button class="mini" id="btn-kw-reload">撤销修改</button>
+        <button class="mini primary" id="btn-kw-save">保存</button>
+        <span class="label" id="kw-dirty"></span>
+      </div>
+      <div class="banner warn" id="kw-platform-hint"></div>
+      <div id="keywords" class="notice-list empty">正在读取…</div>
+      <div class="banner" id="kw-banner"></div>
+      <div class="npreview">
+        <div class="label">试一句话（用运行时的同一套规则匹配，不会真的发到群里）</div>
+        <div class="toolbar">
+          <input id="kw-test-input" class="new-input" type="text" style="flex:1 1 320px"
+                 placeholder="例如：今天牛客有比赛吗" />
+          <button class="mini" id="btn-kw-test">试一下</button>
+        </div>
+        <pre id="kw-test-out" class="preview">—</pre>
       </div>
     </div>
 

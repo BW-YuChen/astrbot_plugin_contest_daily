@@ -13,6 +13,7 @@
  *   apiPost("clear-cache", {kind:"cf"|"nk"|"problemset"|"all"})  清战绩查询缓存
  *   apiPost("quote",       {action, id?, text?, by?})            名言库增/删/屏蔽/恢复
  *   apiPost("notice",      {action:"save", items:[{text,start,end}]})  附加通知整表保存
+ *   apiPost("keyword",     {action:"save"|"toggle"|"test", ...})   关键词回复：整表保存 / 开关 / 预演
  *                                （start/end 是日历选出来的 YYYY-MM-DD，空 = 该端不限）
  *
  * 勾选状态**默认全空**：用户要求「测试要选择推送的群，以免打扰」。
@@ -75,6 +76,19 @@ const els = {
   btnNoticeAdd: $("btn-notice-add"),
   btnNoticeReload: $("btn-notice-reload"),
   btnNoticeSave: $("btn-notice-save"),
+  // 关键词回复（1.9.0）
+  keywords: $("keywords"),
+  kwHint: $("keyword-hint"),
+  kwBanner: $("kw-banner"),
+  kwPlatformHint: $("kw-platform-hint"),
+  kwDirty: $("kw-dirty"),
+  kwEnabled: $("kw-enabled"),
+  btnKwAdd: $("btn-kw-add"),
+  btnKwReload: $("btn-kw-reload"),
+  btnKwSave: $("btn-kw-save"),
+  btnKwTest: $("btn-kw-test"),
+  kwTestInput: $("kw-test-input"),
+  kwTestOut: $("kw-test-out"),
 };
 
 /** 面板的本地状态：会话清单、勾选集合、提醒计划、本轮选中的比赛、名言库、缓存 */
@@ -90,6 +104,11 @@ const state = {
   // 附加通知：serverNotices 是服务器上那份（用来算「改没改」），draft 是正在编辑的
   notices: { items: [], today: "", divider: "---", preview: "", maxLen: 300, maxItems: 20 },
   noticeDraft: [],
+  keywords: {
+    enabled: false, cooldown: 30, items: [],
+    maxRows: 50, maxKeywords: 10, maxKeywordLen: 30, maxReplyLen: 500, platformHint: "",
+  },
+  kwDraft: [],
 };
 
 /** 后端若返回 {status:"ok", data:{...}}，bridge 会自动拆包；这里对两种形态都兼容。 */
@@ -731,6 +750,333 @@ async function doNoticeSave() {
   }
 }
 
+// ---------------------------------------------------------------- 关键词回复（1.9.0）
+//
+// 与 ⑥ 附加通知同一套思路：先在草稿里编辑，点「保存」才写回配置（写的是**同一份**
+// keyword_replies，指令 /关键词 改的也是它）。区别只有一个 ——
+// 关键词有**唯一性**约束（用户明确要求「不得关键词重复」）：
+//   * 每敲一个字就重算一次重复，重复的输入框当场标红；
+//   * 点保存前再拦一道，明确说「哪两行重了」；
+//   * 服务端 `core/keywords.validate()` 还会独立校验一遍（不只靠前端拦）。
+
+/** 与服务端 core/keywords.normalize 对齐：全角→半角、压缩空白、小写。 */
+function kwNorm(s) {
+  return String(s || "")
+    .replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[\u3000]/g, " ")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+/** 拆关键词：与服务端同一个分隔符集合（不含空格 —— 带空格的词是合法的） */
+function kwSplit(raw) {
+  return String(raw || "")
+    .split(/[,，、;；|\n\r]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/** `{归一化词: [行下标…]}`，只返回重复的 */
+function kwDupMap(rows) {
+  const seen = {};
+  (rows || []).forEach((row, i) => {
+    kwSplit(row.keywords).forEach((kw) => {
+      const k = kwNorm(kw);
+      if (!k) return;
+      (seen[k] = seen[k] || []).push(i);
+    });
+  });
+  const out = {};
+  Object.keys(seen).forEach((k) => {
+    if (seen[k].length > 1) out[k] = seen[k];
+  });
+  return out;
+}
+
+function kwKey(rows) {
+  return JSON.stringify(
+    (rows || []).map((r) => [kwNorm(r.keywords), String(r.reply || ""), r.mode === "all" ? "all" : "any"])
+  );
+}
+
+function kwIsDirty() {
+  return kwKey(state.kwDraft) !== kwKey(state.keywords.items || []);
+}
+
+function updateKeywordDirty() {
+  const dirty = kwIsDirty();
+  if (els.kwDirty) els.kwDirty.textContent = dirty ? "有未保存的修改" : "";
+  if (els.btnKwSave) els.btnKwSave.disabled = !dirty;
+}
+
+/** 每行的输入框与徽章（重建列表时同步刷新；编辑时也靠它只更新徽章、不重建 DOM） */
+let kwNodes = [];
+
+function kwRowNode(row, i, dupMap) {
+  const wrap = el("div", "kw-row");
+  wrap.dataset.i = String(i);
+  wrap.appendChild(el("span", "nidx", String(i + 1)));
+
+  // 逻辑关系：与 = 所有词都出现才回；或 = 任一出现就回（默认，兼容老配置）
+  const mode = el("select", "kw-mode");
+  [
+    ["any", "或"],
+    ["all", "与"],
+  ].forEach(([val, label]) => {
+    const opt = el("option", "", label);
+    opt.value = val;
+    if ((row.mode === "all" ? "all" : "any") === val) opt.selected = true;
+    mode.appendChild(opt);
+  });
+  mode.title = "或 = 任意一个关键词出现就回；与 = 所有关键词都出现才回";
+  mode.addEventListener("change", () => {
+    state.kwDraft[i].mode = mode.value === "all" ? "all" : "any";
+    updateKeywordDirty();
+  });
+  wrap.appendChild(mode);
+
+  const kws = el("input", "kw-keywords");
+  kws.type = "text";
+  kws.maxLength = (state.keywords.maxKeywords || 10) * ((state.keywords.maxKeywordLen || 30) + 2);
+  kws.placeholder = "关键词，多个用逗号隔开（如 牛客,nowcoder）";
+  kws.value = row.keywords || "";
+  const dupKeys = kwSplit(row.keywords).filter((k) => dupMap[kwNorm(k)]);
+  if (dupKeys.length) kws.classList.add("dup");
+  kws.addEventListener("input", () => {
+    state.kwDraft[i].keywords = kws.value;
+    refreshKeywordRows(); // 重复是相对的：改了这行，别的行也要跟着标红/取消标红
+    updateKeywordDirty();
+  });
+  wrap.appendChild(kws);
+
+  const reply = el("input", "kw-reply");
+  reply.type = "text";
+  reply.maxLength = state.keywords.maxReplyLen || 500;
+  reply.placeholder = "命中后回复这句话";
+  reply.value = row.reply || "";
+  reply.addEventListener("input", () => {
+    state.kwDraft[i].reply = reply.value;
+    refreshKeywordRows();
+    updateKeywordDirty();
+  });
+  wrap.appendChild(reply);
+
+  const tag = el("span", "tag");
+  wrap.appendChild(tag);
+
+  const del = el("button", "mini", "删除");
+  del.type = "button";
+  del.addEventListener("click", () => {
+    state.kwDraft.splice(i, 1);
+    renderKeywords();
+  });
+  wrap.appendChild(del);
+
+  kwNodes[i] = { input: kws, tag };
+  return wrap;
+}
+
+/** 重算所有行的徽章与标红（不重建 DOM，所以输入框焦点与光标位置都不会丢） */
+function refreshKeywordRows() {
+  kwNodes = kwNodes || [];
+  kwNodes.forEach((node, i) => {
+    if (node) refreshKeywordRow(i, node.input, node.tag);
+  });
+  updateKwHint();
+}
+
+/** 单行徽章：重复 > 缺项 > 正常（重复最要紧，先说它） */
+function refreshKeywordRow(i, input, tag) {
+  const row = state.kwDraft[i] || {};
+  const words = kwSplit(row.keywords);
+  const dupMap = kwDupMap(state.kwDraft);
+  const dups = words.filter((k) => dupMap[kwNorm(k)]);
+  if (input) input.classList.toggle("dup", dups.length > 0);
+  if (!tag) return;
+  if (dups.length) {
+    tag.className = "tag denied";
+    tag.textContent = "重复：" + dups.join("、");
+  } else if (!words.length) {
+    tag.className = "tag skipped";
+    tag.textContent = "没填关键词";
+  } else if (!String(row.reply || "").trim()) {
+    tag.className = "tag skipped";
+    tag.textContent = "没填回答";
+  } else {
+    tag.className = "tag sent";
+    tag.textContent = words.length > 1 ? `${words.length} 个词` : "1 个词";
+  }
+}
+
+function updateKwHint() {
+  if (!els.kwHint) return;
+  const draft = state.kwDraft || [];
+  const nDup = Object.keys(kwDupMap(draft)).length;
+  els.kwHint.textContent = draft.length
+    ? `共 ${draft.length} 行${nDup ? ` · ${nDup} 个词重复` : ""}`
+    : "暂无";
+}
+
+function renderKeywords() {
+  const draft = state.kwDraft || [];
+  const dupMap = kwDupMap(draft);
+  els.keywords.innerHTML = "";
+  kwNodes = []; // 重建列表：旧节点全部作废，别让 refreshKeywordRows 摸到游离节点
+  if (!draft.length) {
+    els.keywords.className = "notice-list empty";
+    els.keywords.appendChild(
+      el("div", "", "还没有关键词。点「加一行」—— 一行可以挂多个词，它们共用一个回答。")
+    );
+  } else {
+    els.keywords.className = "notice-list";
+    draft.forEach((row, i) => els.keywords.appendChild(kwRowNode(row, i, dupMap)));
+  }
+  if (els.btnKwAdd) els.btnKwAdd.disabled = draft.length >= (state.keywords.maxRows || 50);
+  refreshKeywordRows(); // 首次渲染就把徽章 / 标红算出来
+  updateKwHint();
+  updateKeywordDirty();
+}
+
+/** 服务端返回的整份关键词数据接管；`onlyHeader` = 有未保存修改时只同步开关与提示 */
+function applyKeywords(data, onlyHeader) {
+  if (!data || typeof data !== "object") return;
+  state.keywords = {
+    enabled: !!data.enabled,
+    cooldown: Number(data.cooldown || 0),
+    items: (data.items || []).map((it) => ({
+      keywords: String((it && it.keywords) || ""),
+      reply: String((it && it.reply) || ""),
+      mode: it && it.mode === "all" ? "all" : "any",
+      duplicated: (it && it.duplicated) || [],
+      incomplete: !!(it && it.incomplete),
+    })),
+    maxRows: data.maxRows || 50,
+    maxKeywords: data.maxKeywords || 10,
+    maxKeywordLen: data.maxKeywordLen || 30,
+    maxReplyLen: data.maxReplyLen || 500,
+    platformHint: data.platformHint || "",
+  };
+  if (els.kwEnabled) els.kwEnabled.checked = !!state.keywords.enabled;
+  if (els.kwPlatformHint) {
+    els.kwPlatformHint.textContent = state.keywords.platformHint || "";
+    els.kwPlatformHint.classList.toggle("show", !!state.keywords.platformHint);
+  }
+  if (onlyHeader) return;
+  state.kwDraft = state.keywords.items.map((it) => ({
+    keywords: it.keywords,
+    reply: it.reply,
+    mode: it.mode,
+  }));
+  renderKeywords();
+}
+
+function addKeywordRow() {
+  const max = state.keywords.maxRows || 50;
+  if (state.kwDraft.length >= max) {
+    bannerIn(els.kwBanner, "warn", `最多 ${max} 行，请先删掉一些再加。`);
+    return;
+  }
+  clearBannerIn(els.kwBanner);
+  state.kwDraft.push({ keywords: "", reply: "", mode: "any" });
+  renderKeywords();
+  const boxes = els.keywords.querySelectorAll ? els.keywords.querySelectorAll("input.kw-keywords") : [];
+  const last = boxes[boxes.length - 1];
+  if (last && typeof last.focus === "function") last.focus();
+}
+
+function reloadKeywords() {
+  state.kwDraft = (state.keywords.items || []).map((it) => ({
+    keywords: it.keywords,
+    reply: it.reply,
+    mode: it.mode,
+  }));
+  clearBannerIn(els.kwBanner);
+  renderKeywords();
+}
+
+async function doKeywordSave() {
+  const btn = els.btnKwSave;
+  const old = btn.textContent;
+  const dupMap = kwDupMap(state.kwDraft);
+  const dupWords = Object.keys(dupMap);
+  if (dupWords.length) {
+    const i = dupMap[dupWords[0]];
+    bannerIn(
+      els.kwBanner,
+      "err",
+      `关键词不能重复：第 ${i[0] + 1} 行和第 ${i[1] + 1} 行都有「${dupWords[0]}」。\n` +
+        "同一个词挂两个回答，机器不知道该回哪句 —— 合并到同一行再保存。"
+    );
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "保存中…";
+  clearBannerIn(els.kwBanner);
+  try {
+    const items = state.kwDraft.map((r) => ({
+      keywords: r.keywords || "",
+      reply: r.reply || "",
+      mode: r.mode === "all" ? "all" : "any",
+    }));
+    const data = unwrap(await bridge.apiPost("keyword", { action: "save", items }));
+    if (data && data.keywords) applyKeywords(data.keywords);
+    if (!data || data.ok === false) {
+      bannerIn(els.kwBanner, "err", (data && data.message) || "保存没有完成");
+    } else {
+      bannerIn(els.kwBanner, "ok", data.message || "已保存");
+    }
+  } catch (e) {
+    bannerIn(els.kwBanner, "err", "保存失败：" + errText(e));
+  } finally {
+    btn.textContent = old;
+    updateKeywordDirty(); // 出错时仍保留「有未保存的修改」
+  }
+}
+
+async function doKeywordToggle() {
+  const want = !!(els.kwEnabled && els.kwEnabled.checked);
+  clearBannerIn(els.kwBanner);
+  try {
+    const data = unwrap(await bridge.apiPost("keyword", { action: "toggle", enabled: want }));
+    if (data && data.keywords) applyKeywords(data.keywords, kwIsDirty());
+    if (!data || data.ok === false) {
+      if (els.kwEnabled) els.kwEnabled.checked = !want; // 失败回滚开关，别让人以为开上了
+      bannerIn(els.kwBanner, "err", (data && data.message) || "开关没有生效");
+    } else {
+      bannerIn(els.kwBanner, "ok", data.message || "已切换");
+    }
+  } catch (e) {
+    if (els.kwEnabled) els.kwEnabled.checked = !want;
+    bannerIn(els.kwBanner, "err", "切换失败：" + errText(e));
+  }
+}
+
+async function doKeywordTest() {
+  const text = String((els.kwTestInput && els.kwTestInput.value) || "").trim();
+  if (!text) {
+    bannerIn(els.kwBanner, "warn", "先在上面输入一句话再试。");
+    return;
+  }
+  clearBannerIn(els.kwBanner);
+  try {
+    const data = unwrap(await bridge.apiPost("keyword", { action: "test", text }));
+    if (!data || data.ok === false) {
+      bannerIn(els.kwBanner, "err", (data && data.message) || "试不了");
+      return;
+    }
+    const m = data.match;
+    if (!m) {
+      els.kwTestOut.textContent = "不会命中任何一行 —— 这句话在群里说，机器人不会回。";
+    } else {
+      els.kwTestOut.textContent =
+        `命中第 ${m.index + 1} 行【${m.keywords}】\n\n实际会回复：\n${m.reply}`;
+    }
+  } catch (e) {
+    bannerIn(els.kwBanner, "err", "试不了：" + errText(e));
+  }
+}
+
 // ---------------------------------------------------------------- 缓存维护（1.6.0）
 
 function cacheRow(kind, name, detail, count) {
@@ -895,6 +1241,8 @@ async function loadStatus(opts) {
     // 通知只在「没有未保存的修改」时才用服务器的覆盖 —— 否则点一次「刷新状态」
     // 就把正在编的内容丢了，这种静默丢失比看到旧数据难受得多
     if (data.notices && !noticeIsDirty()) applyNotices(data.notices);
+    // 关键词同理：有未保存修改时只同步开关/提示，绝不覆盖正在编的内容
+    if (data.keywords) applyKeywords(data.keywords, kwIsDirty());
     if (!o.keepDetail) {
       renderDetail(
         "订阅会话明细",
@@ -1044,10 +1392,14 @@ function selectAll(pred) {
     els.cacheBox.textContent = "（不可用）";
     els.notices.textContent = "（不可用）";
     els.noticePreview.textContent = "（不可用）";
+    els.keywords.textContent = "（不可用）";
+    els.kwTestOut.textContent = "（不可用）";
     [els.btnPush, els.btnRemind, els.btnReset, els.btnRefresh,
      els.btnAll, els.btnNone, els.btnUnread, els.btnQuoteAdd,
      els.btnQuoteReset, els.btnOnlyBlocked,
-     els.btnNoticeAdd, els.btnNoticeReload, els.btnNoticeSave].forEach((b) => {
+     els.btnNoticeAdd, els.btnNoticeReload, els.btnNoticeSave,
+     els.btnKwAdd, els.btnKwReload, els.btnKwSave, els.btnKwTest,
+     els.kwEnabled].forEach((b) => {
       if (b) b.disabled = true;
     });
     return;
@@ -1088,6 +1440,20 @@ function selectAll(pred) {
   els.btnNoticeAdd.addEventListener("click", addNoticeRow);
   els.btnNoticeReload.addEventListener("click", reloadNotices);
   els.btnNoticeSave.addEventListener("click", doNoticeSave);
+  // 关键词回复（1.9.0）
+  if (els.btnKwAdd) els.btnKwAdd.addEventListener("click", addKeywordRow);
+  if (els.btnKwReload) els.btnKwReload.addEventListener("click", reloadKeywords);
+  if (els.btnKwSave) els.btnKwSave.addEventListener("click", doKeywordSave);
+  if (els.btnKwTest) els.btnKwTest.addEventListener("click", doKeywordTest);
+  if (els.kwEnabled) els.kwEnabled.addEventListener("change", doKeywordToggle);
+  if (els.kwTestInput) {
+    els.kwTestInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        doKeywordTest();
+      }
+    });
+  }
   [els.quoteNewText, els.quoteNewBy].forEach((box) => {
     box.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {

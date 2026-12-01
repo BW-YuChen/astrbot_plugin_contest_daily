@@ -227,6 +227,7 @@ except Exception:  # noqa: BLE001  老版本 AstrBot / 桩测试环境没有这�
     class GreedyStr(str):  # type: ignore[no-redef]
         """兜底占位：老版本 AstrBot 没有 GreedyStr，退化成普通字符串参数。"""
 
+from .core import keywords as keyword_lib
 from .core import notices as notices_lib
 from .core import render
 from .core import quotes as quote_lib
@@ -645,6 +646,9 @@ class ContestDailyPlugin(Star):
         self._remind_fail_count: dict = {}   # {"比赛id|umo": 连续失败次数}
         # QQ 官方「适配器没有会话缓存」的提示去重（1.8.3，每会话只提示一次）
         self._qo_cache_warned: set = set()
+        # 关键词回复（1.9.0）：{「会话|关键词」: 上次回复时间戳}，按行冷却，防刷屏
+        self._kw_last_hit: dict = {}
+        self._kw_seen: set = set()   # 已经打过「命中并回复」日志的（umo|关键词），避免刷屏
         # 手动推送测试（面板按钮 / /推送测试 指令）：全局互斥，防止连点把群刷爆
         self._test_push_lock = asyncio.Lock()
         self._last_push_result: dict | None = None  # 最近一次「推送一轮」的结果（面板展示用）
@@ -685,6 +689,7 @@ class ContestDailyPlugin(Star):
             (f"/{PLUGIN_NAME}/clear-cache", self.page_clear_cache, ["POST"], "清除战绩查询缓存"),
             (f"/{PLUGIN_NAME}/quote", self.page_quote, ["POST"], "名言库管理（增删/屏蔽）"),
             (f"/{PLUGIN_NAME}/notice", self.page_notice, ["POST"], "日报附加通知（表格编辑）"),
+            (f"/{PLUGIN_NAME}/keyword", self.page_keyword, ["POST"], "关键词自动回复（表格增删改查）"),
         )
         for route, handler, methods, desc in routes:
             try:
@@ -1039,6 +1044,107 @@ class ContestDailyPlugin(Star):
         except Exception as e:  # noqa: BLE001
             return f"配置写盘失败（内存里已生效，重启后会丢）：{type(e).__name__}: {e}"
         return ""
+
+    # ---------------------------------------------------------------- 关键词回复（1.9.0）
+    #
+    # 数据只存一份：配置项 `keyword_replies`（template_list）。所以
+    #   * 配置页的表格、插件面板的第 ⑦ 区、群里 `/关键词 ...` 指令，
+    #     读写的都是**同一份**数据，不存在「面板改了指令看不到」；
+    #   * 表里一行 = 若干个关键词 + 一个回答（用户要求的「多个关键词对一个回答」），
+    #     关键词跨行重复会被拒绝（同一个词挂两个回答，机器永远不知道回哪句）。
+
+    def _keyword_enabled(self) -> bool:
+        """总开关。配置 `keyword_reply_enabled`，默认 **关**。
+
+        默认关是有意的：本功能要跑起来得先让机器人收到**群里的普通消息**
+        （QQ 官方机器人默认只收 @ 消息），没配好权限就开着只会让人以为它坏了。
+        """
+        try:
+            return bool(self._cfg("keyword_reply_enabled", False))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _keyword_cooldown(self) -> int:
+        """同一会话同一个关键词的冷却秒数（0 = 不冷却）。夹在 0~3600，配错退回 30。"""
+        try:
+            v = int(self._cfg("keyword_reply_cooldown", 30))
+        except (TypeError, ValueError):
+            return 30
+        return max(0, min(3600, v))
+
+    def _keyword_stop_llm(self) -> bool:
+        """命中后是否拦下后续流程（默认拦：否则大模型会再答一遍，同一句话两个回答）。"""
+        try:
+            return bool(self._cfg("keyword_reply_stop_llm", True))
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _keyword_rows(self) -> list:
+        """运行用的行（已清洗、缺回答的坏行已丢）。任何异常都退回空表，绝不让监听器崩。"""
+        try:
+            return keyword_lib.parse(self._cfg("keyword_replies", []))
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[contest_daily] 读关键词表失败（按空表处理）: {type(e).__name__}: {e}")
+            return []
+
+    def _set_cfg_value(self, key: str, value) -> str:
+        """写一个配置项并落盘；返回错误文案（空串 = 成功）。面板/指令改配置都走这里。"""
+        try:
+            self.config[key] = value  # type: ignore[index]
+        except Exception as e:  # noqa: BLE001
+            return f"写入配置失败：{type(e).__name__}: {e}"
+        save = getattr(self.config, "save_config", None)
+        if not callable(save):
+            return ""  # 纯 dict 形态（桩环境）：内存里已生效
+        try:
+            save()
+        except Exception as e:  # noqa: BLE001
+            return f"配置写盘失败（内存里已生效，重启后会丢）：{type(e).__name__}: {e}"
+        return ""
+
+    def _save_keyword_rows(self, rows: list) -> str:
+        """把校验过的行写回配置；返回错误文案（空串 = 成功）。同 `_save_notices` 的口径。"""
+        return self._set_cfg_value("keyword_replies", rows)
+
+    def _keyword_platform_hint(self) -> str:
+        """当前有没有 QQ 官方会话 —— 有的话提醒一句「本功能需要群聊消息权限」。"""
+        try:
+            subs = self.store.list_subscriptions()
+        except Exception:  # noqa: BLE001
+            return ""
+        for umo in subs or []:
+            if str(umo).split(":", 1)[0] in QO_PLATFORM_NAMES:
+                return (
+                    "检测到 QQ 官方平台会话：官方机器人**默认只把 @机器人 的消息交给适配器**，"
+                    "关键词回复要对普通聊天生效，需先在开放平台申请「群聊消息」权限；"
+                    "否则只有 @机器人 时说的话会被匹配。"
+                )
+        return ""
+
+    def _panel_keywords(self) -> dict:
+        """面板「关键词回复」区要的数据（1.9.0）。
+
+        `items` 用 `panel_rows()` 而不是 `parse()`：手改配置留下的半行（缺回答）
+        也要显示出来，否则用户会以为「我明明写了，怎么面板里没有」。
+        """
+        raw = self._cfg("keyword_replies", [])
+        try:
+            items = keyword_lib.panel_rows(raw)
+        except Exception:  # noqa: BLE001
+            items = []
+        rows = self._keyword_rows()
+        return {
+            "enabled": self._keyword_enabled(),
+            "cooldown": self._keyword_cooldown(),
+            "stopLlm": self._keyword_stop_llm(),
+            "items": items,
+            "rows": len(rows),
+            "maxRows": keyword_lib.MAX_ROWS,
+            "maxKeywords": keyword_lib.MAX_KEYWORDS,
+            "maxKeywordLen": keyword_lib.MAX_KEYWORD_LEN,
+            "maxReplyLen": keyword_lib.MAX_REPLY_LEN,
+            "platformHint": self._keyword_platform_hint(),
+        }
 
     def _panel_quotes(self) -> dict:
         """面板「名言库」区要的整份数据：**全部**名言（含被屏蔽的）+ 分类摘要。
@@ -1423,6 +1529,7 @@ class ContestDailyPlugin(Star):
         "推送测试": "admin",
         "提醒测试": "admin",
         "群备注": "admin",
+        "关键词": "admin",
         "清缓存": "admin",
     }
     # 无权限时的默认回复（可在配置里改，见 deny_template）
@@ -1726,6 +1833,90 @@ class ContestDailyPlugin(Star):
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[contest_daily] 未识别指令兜底异常（忽略）: {type(e).__name__}: {e}")
 
+    # ---------------------------------------------------------------- 关键词回复（1.9.0）
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=-90)
+    async def on_keyword_reply(self, event: AstrMessageEvent):
+        """群里出现关键词就回一句预设内容（1.9.0，用户 2026-12-01 的需求）。
+
+        ## 触发条件（宁可少回，也不乱回）
+
+        ① 总开关开着（`keyword_reply_enabled`），且表里至少有一行**可用**（有词有回答）；
+        ② **只认群消息** —— 用户要的是「群内出现关键词时回复」，私聊一律不参与；
+        ③ 不是指令：带唤醒前缀（默认 `/`）的消息直接跳过，否则 `/日报` 可能顺手触发一堆词；
+           已经被前面处理器发过言 / 停掉的也跳过；
+        ④ 不是机器人自己发的 —— 否则回答文本里恰好含关键词时会自问自答；
+        ⑤ 同一会话、同一关键词在冷却外（`keyword_reply_cooldown`，默认 30 秒，0 = 不限）。
+
+        命中后**只回一条**：多行同时命中时取表格里**最靠前**的那行（`keyword_lib.match`），
+        绝不连发几条把群刷屏。默认随后 `stop_event()`，免得大模型把同一句话再答一遍
+        （不想要就关掉 `keyword_reply_stop_llm`，让它只作为「多一句提示」）。
+
+        ⚠️ **前提条件**：机器人得先能收到群里的**普通消息**。QQ 官方机器人默认只把
+        「@机器人」的消息交给适配器，需要在开放平台申请「群聊消息」权限；协议端
+        （NapCat / aiocqhttp）默认就能收到全部群消息。收不到消息时本方法根本不会被调用 ——
+        不报错、也不刷日志，所以面板里专门放了这句提醒。
+        """
+        try:
+            if not self._keyword_enabled():
+                return
+            rows = self._keyword_rows()
+            if not rows:
+                return
+            if event.is_stopped() or getattr(event, "_has_send_oper", False):
+                return
+            try:
+                if not event.get_group_id():  # 私聊不参与（用户要的是群内关键词）
+                    return
+            except Exception:  # noqa: BLE001 取不到会话信息就当不匹配，绝不乱回
+                return
+            text = str(event.get_message_str() or "").strip()
+            if not text:
+                return
+            for prefix in self._wake_prefixes():
+                if prefix and text.startswith(prefix):
+                    return  # 指令形态：交给指令处理，不参与关键词
+            try:
+                if str(event.get_sender_id() or "") == str(event.get_self_id() or ""):
+                    return  # 自己的消息
+            except Exception:  # noqa: BLE001
+                pass
+
+            hit = keyword_lib.match(text, rows)
+            if not hit:
+                return
+            index, row = hit
+            kws = str(row.get("keywords") or "")
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            now = time.time()
+            cd = self._keyword_cooldown()
+            key = f"{umo}|{keyword_lib.normalize(kws)}"
+            last = float(self._kw_last_hit.get(key) or 0.0)
+            if cd and now - last < cd:
+                logger.debug(
+                    f"[contest_daily] 关键词「{kws}」在冷却中（{int(cd - (now - last))}s 后才会再回）：{umo}"
+                )
+                return
+            self._kw_last_hit[key] = now
+            if len(self._kw_last_hit) > 2000:  # 冷却表别无限涨：只留最近一小时有用的
+                cutoff = now - max(3600, cd * 10)
+                self._kw_last_hit = {k: v for k, v in self._kw_last_hit.items() if v >= cutoff}
+
+            tag = f"{umo}|{kws}"
+            if tag in self._kw_seen:
+                logger.debug(f"[contest_daily] 关键词「{kws}」已回复（{umo}）")
+            else:
+                self._kw_seen.add(tag)
+                logger.info(
+                    f"[contest_daily] 关键词命中「{kws}」（表格第 {index + 1} 行）→ 已回复：{umo}"
+                )
+
+            yield event.plain_result(str(row.get("reply") or ""))
+            if self._keyword_stop_llm():
+                event.stop_event()
+        except Exception as e:  # noqa: BLE001 自动回复再怎么样也不能把事件链路搞崩
+            logger.debug(f"[contest_daily] 关键词回复异常（忽略）: {type(e).__name__}: {e}")
+
     # ---------------------------------------------------------------- 调度
 
     def _refresh_minutes(self) -> int:
@@ -1748,6 +1939,7 @@ class ContestDailyPlugin(Star):
         levels = ", ".join(f"/{k}={self._cmd_level(k)}" for k in self.DEFAULT_PERMISSIONS)
         logger.info(f"[contest_daily] 各指令权限等级：{levels}（可在配置「各指令权限等级」里改）")
         await self._warn_if_push_unavailable()
+        await self._warn_if_keyword_unavailable()
         while True:
             try:
                 now = time.time()
@@ -1820,6 +2012,30 @@ class ContestDailyPlugin(Star):
             )
         except Exception as e:  # noqa: BLE001 预检失败绝不影响启动
             logger.debug(f"[contest_daily] 推送权限预检跳过: {type(e).__name__}: {e}")
+
+    async def _warn_if_keyword_unavailable(self) -> None:
+        """启动预检：关键词回复开着，但当前平台可能收不到普通群消息（1.9.0）。
+
+        最典型的失败是「配置全对、群里也确实说话了，就是不回」—— 因为 QQ 官方适配器
+        默认只把 **@机器人** 的消息交上来，普通聊天根本到不了插件，本监听器连被调用的
+        机会都没有，日志里一片安静，用户只能瞎猜。所以启动时先说清楚这一句。
+        """
+        try:
+            if not self._keyword_enabled():
+                return
+            rows = self._keyword_rows()
+            if not rows:
+                logger.info(
+                    "[contest_daily] 关键词回复已开启，但表里还没有可用的一行"
+                    "（要同时有关键词和回答才算）"
+                )
+                return
+            logger.info(f"[contest_daily] 关键词回复已开启：{len(rows)} 行生效")
+            hint = await asyncio.to_thread(self._keyword_platform_hint)
+            if hint:
+                logger.warning(f"[contest_daily] {hint}")
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[contest_daily] 关键词预检跳过: {type(e).__name__}: {e}")
 
     async def terminate(self):
         """插件卸载/停用时取消后台任务（调度循环 + 缓存清理各一个）。"""
@@ -2451,6 +2667,8 @@ class ContestDailyPlugin(Star):
                 "quotes": self._panel_quotes(),
                 # 1.8.10 新增：附加通知（日期已规整成 YYYY-MM-DD，面板用日历编辑）
                 "notices": self._panel_notices(),
+                # 1.9.0 新增：关键词回复（表格编辑 + 开关 + 试一句话）
+                "keywords": self._panel_keywords(),
             }
         )
 
@@ -2732,6 +2950,106 @@ class ContestDailyPlugin(Star):
             msg += f"，其中 {showing} 条在今天的范围内" if showing else "，但今天一条都不在范围内"
             msg += "\n下次推送（含手动 /日报）立刻按新配置走。"
         return _jresp({"ok": True, "message": msg, "notices": panel})
+
+    async def page_keyword(self):
+        """POST keyword —— 关键词回复的表格化编辑（1.9.0）。
+
+        body 三种：
+          `{"action": "save",   "items": [{"keywords": "牛客,nowcoder", "reply": "..."}]}`
+          `{"action": "toggle", "enabled": true}`
+          `{"action": "test",   "text": "今天牛客有比赛吗"}`
+
+        为什么还要 `test`：匹配口径是「归一化后子串命中」（全角半角、大小写都不敏感），
+        前端复刻一遍迟早会跑偏。让服务端用**运行时同一份** `keyword_lib.match()`
+        回一句「会命中哪一行」，用户就不用靠发到群里试。
+
+        服务端不信任前端：保存前一律过 `keyword_lib.validate()` —— 关键词跨行重复、
+        缺回答、超长都会被拒，理由随响应返回（`message`），面板原样显示。
+        """
+        params = await self._params()
+        action = str(params.get("action") or "save").strip().lower()
+        panel = self._panel_keywords()
+
+        if action in ("test", "测试"):
+            text = str(params.get("text") or "")
+            try:
+                hit = keyword_lib.match(text, self._keyword_rows())
+            except Exception as e:  # noqa: BLE001
+                return _jresp({"ok": False, "message": f"匹配失败：{type(e).__name__}: {e}", "keywords": panel})
+            if not hit:
+                return _jresp(
+                    {
+                        "ok": True,
+                        "message": "这段文字不会命中任何一行" if text.strip() else "先输入一段文字",
+                        "match": None,
+                        "keywords": panel,
+                    }
+                )
+            idx, row = hit
+            return _jresp(
+                {
+                    "ok": True,
+                    "message": f"命中第 {idx + 1} 行",
+                    "match": {
+                        "index": idx,
+                        "keywords": row.get("keywords") or "",
+                        "reply": row.get("reply") or "",
+                    },
+                    "keywords": panel,
+                }
+            )
+
+        if action in ("toggle", "开关"):
+            raw = params.get("enabled")
+            if isinstance(raw, bool):
+                want = raw
+            else:
+                want = str(raw).strip().lower() in ("1", "true", "on", "yes", "开", "开启")
+            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_enabled", want)
+            panel = self._panel_keywords()
+            if why:
+                return _jresp({"ok": False, "message": why, "keywords": panel})
+            if not want:
+                msg = "已关闭关键词回复 —— 群里说话不会再触发任何回复"
+            elif not self._keyword_rows():
+                msg = "已开启，但表里还没有可用的一行 —— 先「加一行」或发 /关键词 加 词=回答"
+            else:
+                msg = f"已开启关键词回复，当前 {len(self._keyword_rows())} 行生效"
+            logger.info(f"[contest_daily] 面板{'开启' if want else '关闭'}关键词回复")
+            return _jresp({"ok": True, "message": msg, "keywords": panel})
+
+        if action not in ("save", "保存", "set"):
+            return _jresp(
+                {
+                    "ok": False,
+                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / test）",
+                    "keywords": panel,
+                }
+            )
+
+        rows, err = keyword_lib.validate(params.get("items"))
+        if err:
+            return _jresp({"ok": False, "message": err, "keywords": panel})
+        assert rows is not None
+        try:
+            why = await asyncio.to_thread(self._save_keyword_rows, rows)
+        except Exception as e:  # noqa: BLE001
+            return _jresp(
+                {"ok": False, "message": f"保存失败：{type(e).__name__}: {e}", "keywords": panel}
+            )
+        panel = self._panel_keywords()
+        if why:
+            return _jresp({"ok": False, "message": why, "keywords": panel})
+
+        n = len(rows)
+        logger.info(f"[contest_daily] 面板保存关键词表：{n} 行")
+        if not n:
+            msg = "已清空全部关键词 —— 群里说话不会再触发回复"
+        else:
+            msg = f"已保存 {n} 行（共 {sum(len(keyword_lib.split_keywords(r.get('keywords'))) for r in rows)} 个关键词）"
+            if not panel.get("enabled"):
+                msg += "\n⚠️ 总开关现在是**关**的，这些行还不会生效 —— 点上面的开关打开"
+        return _jresp({"ok": True, "message": msg, "keywords": panel})
 
     def _find_quote_row(self, qid: str) -> dict | None:
         """按面板 id 回查一条名言（不信前端传来的正文，只认 id）。"""
@@ -3499,6 +3817,328 @@ class ContestDailyPlugin(Star):
             lines.append("ℹ️ 本轮已把送达的会话记为「今天已发」，今天到点后不再重复推送。")
         return "\n".join(lines)
 
+
+    # ---------------------------------------------------------------- 关键词回复指令（1.9.0）
+
+    @filter.command("关键词", alias={"关键字", "keyword", "词条"})
+    async def cmd_keyword(self, event: AstrMessageEvent, arg: GreedyStr = GreedyStr):
+        """关键词自动回复的增删改查（仅授权用户，默认 admin）。
+
+        用法：
+          /关键词                          看整张表（含开关状态）
+          /关键词 加 牛客,nowcoder = 牛客比赛都在 ac.nowcoder.com 哦
+          /关键词 改 牛客 = 新的回答         改「有这个词的那一行」的回答
+          /关键词 删 牛客                   删掉含这个词的整行（多个词用空格隔开）
+          /关键词 查 now                    按关键词查
+          /关键词 试 今天牛客有比赛吗        看这句话会命中哪一行（不真的发）
+          /关键词 开 | /关键词 关            总开关
+          /关键词 清空 确认                  清空整张表（要带「确认」二字）
+          /关键词 帮助                      看这段说明
+
+        一个词只能挂一个回答：加词时若和表里已有词重复，会被明确拒绝并告诉你是哪两行。
+        这一份数据同时就是配置项 `keyword_replies` —— 面板第 ⑦ 区、配置页表格看到的都是它。
+        """
+        deny = self._deny_if_restricted(event, "关键词")
+        if deny:
+            yield event.plain_result(deny)
+            return
+
+        raw = _greedy(arg).strip()
+        rows = self._keyword_rows()
+        items = [
+            {
+                "keywords": r.get("keywords") or "",
+                "reply": r.get("reply") or "",
+                "mode": r.get("mode") or "any",
+            }
+            for r in rows
+        ]
+
+        def _state() -> str:
+            return "✅ 已开启" if self._keyword_enabled() else "⛔ 已关闭（/关键词 开 可打开）"
+
+        def _brief(text: str, n: int = 40) -> str:
+            one = " ".join(str(text or "").split())
+            return one if len(one) <= n else one[:n] + "…"
+
+        def _table() -> str:
+            lines = [f"🔑 关键词自动回复（{_state()}）", ""]
+            if not items:
+                lines.append("（表里还是空的）")
+            for i, it in enumerate(items, 1):
+                _m = "与" if keyword_lib.norm_mode(it.get("mode")) == keyword_lib.MODE_ALL else "或"
+                lines.append(f"{i}. 【{_m}】{it['keywords']}")
+                reply_lines = str(it["reply"]).split("\n")
+                lines.append(f"    → {_brief(reply_lines[0], 60)}")
+                if len(reply_lines) > 1:
+                    lines.append(f"    （共 {len(reply_lines)} 行）")
+            lines += [
+                "",
+                f"共 {len(items)} 行 / {sum(len(keyword_lib.split_keywords(i['keywords'])) for i in items)} 个关键词"
+                f"；冷却 {self._keyword_cooldown()} 秒",
+                "加：/关键词 加 词1,词2 = 回答",
+                "改：/关键词 改 词 = 新回答　删：/关键词 删 词",
+                "更多：/关键词 帮助",
+            ]
+            return "\n".join(lines)
+
+        def _help() -> str:
+            return (
+                "🔑 关键词自动回复 · 用法\n"
+                "\n"
+                "· /关键词                      看整张表\n"
+                "· /关键词 加 牛客,nowcoder = 牛客比赛都在 ac.nowcoder.com 哦\n"
+                "    —— 逗号（,、；| 都行）隔开多个关键词，它们共用一个回答\n"
+                "· /关键词 加 与 新生赛,地点 = 在 101 教室 🏫\n"
+                "    —— 加「与」= 这几个词**都要出现**才回（问「新生赛什么时候」不会误答）\n"
+                "    —— 不加（或用「或」）= 任意一个出现就回，这是默认\n"
+                "    —— 回答里可以直接写 emoji，原样发出去\n"
+                "· /关键词 改 牛客 = 新的回答     改这一行的回答（关键词不动）\n"
+                "· /关键词 模式 新生赛 与|或    切换这一行的逻辑关系\n"
+                "· /关键词 删 牛客 牛客网        删掉含这些词的整行\n"
+                "· /关键词 查 now                按关键词查\n"
+                "· /关键词 试 今天牛客有比赛吗    预演：这句话会命中哪一行（不会真发）\n"
+                "· /关键词 开 / 关               总开关\n"
+                "· /关键词 清空 确认             清空整张表\n"
+                "\n"
+                "规则：\n"
+                "· 一个词只能挂一个回答（重复会被拒绝，并告诉你是哪两行重复）；\n"
+                "· 一条消息最多回一次，多行同时命中取**表格最靠前**的那行；\n"
+                "· 同一会话同一个词有冷却（默认 30 秒），群里刷屏不会每句都回；\n"
+                "· 带唤醒前缀的指令（如 /日报）不参与匹配；私聊不参与。\n"
+                "\n"
+                "⚠️ 前提：机器人要能收到群里的**普通消息**。QQ 官方机器人默认只收 @机器人 的消息，"
+                "需在开放平台申请「群聊消息」权限；协议端（NapCat/aiocqhttp）默认就收全部群消息。"
+            )
+
+        if not raw:
+            yield event.plain_result(_table())
+            return
+
+        head, _, rest = raw.partition(" ")
+        sub = head.strip().lower()
+        rest = rest.strip()
+
+        # ---- 开关 ----
+        if sub in ("开", "开启", "打开", "on", "enable", "启用"):
+            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_enabled", True)
+            if why:
+                yield event.plain_result(f"❌ {why}")
+                return
+            yield event.plain_result(
+                "✅ 已开启关键词回复" + (f"（{len(items)} 行生效）" if items else "，但表里还没有关键词")
+            )
+            return
+        if sub in ("关", "关闭", "off", "disable", "停用"):
+            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_enabled", False)
+            if why:
+                yield event.plain_result(f"❌ {why}")
+                return
+            yield event.plain_result("⛔ 已关闭关键词回复 —— 群里说话不会再触发任何回复")
+            return
+
+        # ---- 帮助 ----
+        if sub in ("帮助", "help", "?", "？", "用法"):
+            yield event.plain_result(_help())
+            return
+
+        # ---- 清空 ----
+        if sub in ("清空", "clear", "重置"):
+            if rest not in ("确认", "确认清空", "确定"):
+                yield event.plain_result(
+                    f"⚠️ 这会删掉全部 {len(items)} 行，且不能撤销。\n"
+                    "确实要清空就发：/关键词 清空 确认"
+                )
+                return
+            why = await asyncio.to_thread(self._save_keyword_rows, [])
+            if why:
+                yield event.plain_result(f"❌ {why}")
+                return
+            logger.info(f"[contest_daily] 指令清空关键词表（原 {len(items)} 行）：{_safe_sid(event)}")
+            yield event.plain_result(f"✅ 已清空关键词表（原 {len(items)} 行）")
+            return
+
+        # ---- 加 ----
+        if sub in ("加", "添加", "新增", "add", "new"):
+            # 逻辑关系前缀：`加 与 词1,词2 = 回答` / `加 与:词1,词2=回答`，默认「或」
+            mode, body = keyword_lib.take_mode_prefix(rest)
+            if "=" not in body and "＝" not in body:
+                yield event.plain_result(
+                    "❌ 格式：/关键词 加 [与] 词1,词2 = 回答内容\n"
+                    "例：/关键词 加 牛客,nowcoder = 牛客比赛都在 ac.nowcoder.com 哦\n"
+                    "    /关键词 加 与 新生赛,地点 = 在 101 教室 🏫（两个词都出现才回）"
+                )
+                return
+            parts = re.split(r"[=＝]", body, maxsplit=1)
+            left, right = parts[0], parts[1] if len(parts) > 1 else ""
+            kws = keyword_lib.split_keywords(left)
+            if not kws:
+                yield event.plain_result("❌ 关键词是空的 —— 等号左边写词，如：/关键词 加 牛客 = 回答")
+                return
+            items2 = items + [{"keywords": ",".join(kws), "reply": right, "mode": mode}]
+            new_rows, err = keyword_lib.validate(items2)
+            if err:
+                yield event.plain_result(f"❌ {err}")
+                return
+            why = await asyncio.to_thread(self._save_keyword_rows, new_rows)
+            if why:
+                yield event.plain_result(f"❌ {why}")
+                return
+            logger.info(f"[contest_daily] 指令新增关键词「{','.join(kws)}」：{_safe_sid(event)}")
+            tail = "" if self._keyword_enabled() else "\n⚠️ 总开关现在是关的，用 /关键词 开 才能生效。"
+            yield event.plain_result(
+                f"✅ 已添加第 {len(new_rows)} 行【{keyword_lib.mode_label(mode)}】：{','.join(kws)}\n"
+                f"    → {_brief(right, 60)}{tail}"
+            )
+            return
+
+        # ---- 改 ----
+        if sub in ("改", "修改", "更新", "edit", "set", "update"):
+            parts = re.split(r"[=＝]", rest, maxsplit=1)
+            if len(parts) < 2:
+                yield event.plain_result(
+                    "❌ 格式：/关键词 改 词 = 新回答\n"
+                    "例：/关键词 改 牛客 = 牛客比赛都在 ac.nowcoder.com 哦"
+                )
+                return
+            needle, reply = parts[0].strip(), parts[1]
+            hits = keyword_lib.find(items, needle)
+            if not hits:
+                yield event.plain_result(f"❓ 表里没有含「{needle}」的关键词。发 /关键词 看整张表。")
+                return
+            if len(hits) > 1:
+                lines = [f"⚠️「{needle}」匹配到 {len(hits)} 行，用一个更完整的词重发：", ""]
+                for i in hits:
+                    lines.append(f"· 第 {i + 1} 行：{items[i]['keywords']}")
+                yield event.plain_result("\n".join(lines))
+                return
+            i = hits[0]
+            items2 = [dict(it) for it in items]
+            items2[i]["reply"] = reply
+            new_rows, err = keyword_lib.validate(items2)
+            if err:
+                yield event.plain_result(f"❌ {err}")
+                return
+            why = await asyncio.to_thread(self._save_keyword_rows, new_rows)
+            if why:
+                yield event.plain_result(f"❌ {why}")
+                return
+            logger.info(f"[contest_daily] 指令修改关键词行 {i + 1}：{_safe_sid(event)}")
+            yield event.plain_result(
+                f"✅ 已更新第 {i + 1} 行【{items2[i]['keywords']}】的回答：\n    → {_brief(reply, 60)}"
+            )
+            return
+
+        # ---- 改逻辑关系 ----
+        if sub in ("模式", "关系", "逻辑", "mode"):
+            parts = re.split(r"[\s,，、]+", rest, maxsplit=1)
+            if len(parts) < 2:
+                yield event.plain_result(
+                    "❌ 格式：/关键词 模式 词 与|或\n"
+                    "例：/关键词 模式 新生赛 与   ← 让含「新生赛」的那行改成「全部命中」\n"
+                    "     /关键词 模式 新生赛 或   ← 改回「任一命中」"
+                )
+                return
+            needle, word = parts[0], parts[1].strip()
+            if not keyword_lib.is_all_word(word) and not keyword_lib.is_any_word(word):
+                yield event.plain_result("❌ 关系只能是「与」或「或」（也认 and / or）")
+                return
+            hits = keyword_lib.find(items, needle)
+            if not hits:
+                yield event.plain_result(f"❓ 表里没有含「{needle}」的关键词。")
+                return
+            if len(hits) > 1:
+                lines = [f"⚠️「{needle}」匹配到 {len(hits)} 行，用一个更完整的词重发：", ""]
+                for i in hits:
+                    lines.append(f"· 第 {i + 1} 行：{items[i]['keywords']}")
+                yield event.plain_result("\n".join(lines))
+                return
+            i = hits[0]
+            items2 = [dict(it) for it in items]
+            items2[i]["mode"] = "all" if keyword_lib.is_all_word(word) else "any"
+            new_rows, err = keyword_lib.validate(items2)
+            if err:
+                yield event.plain_result(f"❌ {err}")
+                return
+            why = await asyncio.to_thread(self._save_keyword_rows, new_rows)
+            if why:
+                yield event.plain_result(f"❌ {why}")
+                return
+            yield event.plain_result(
+                f"✅ 第 {i + 1} 行【{items2[i]['keywords']}】的逻辑关系已改为"
+                f"「{keyword_lib.mode_label(items2[i]['mode'])}」"
+            )
+            return
+
+        # ---- 删 ----
+        if sub in ("删", "删除", "移除", "del", "delete", "rm"):
+            tokens = [t for t in re.split(r"[\s,，、]+", rest) if t]
+            if not tokens:
+                yield event.plain_result("❌ 格式：/关键词 删 词（删多个用空格隔开）")
+                return
+            drop: set[int] = set()
+            missed: list[str] = []
+            for t in tokens:
+                hits = keyword_lib.find(items, t)
+                if not hits:
+                    missed.append(t)
+                drop.update(hits)
+            if missed:
+                yield event.plain_result(
+                    f"❓ 这些词在表里找不到：{'、'.join(missed)}\n"
+                    "为避免删错，这一轮什么都没删。发 /关键词 看整张表。"
+                )
+                return
+            items2 = [it for i, it in enumerate(items) if i not in drop]
+            new_rows, err = keyword_lib.validate(items2)
+            if err:
+                yield event.plain_result(f"❌ {err}")
+                return
+            why = await asyncio.to_thread(self._save_keyword_rows, new_rows)
+            if why:
+                yield event.plain_result(f"❌ {why}")
+                return
+            logger.info(f"[contest_daily] 指令删除关键词行 {sorted(i + 1 for i in drop)}：{_safe_sid(event)}")
+            yield event.plain_result(
+                f"✅ 已删除 {len(drop)} 行（{'、'.join(str(i + 1) for i in sorted(drop))}），"
+                f"剩下 {len(new_rows)} 行"
+            )
+            return
+
+        # ---- 查 ----
+        if sub in ("查", "查询", "搜", "find", "search"):
+            if not rest:
+                yield event.plain_result("❌ 格式：/关键词 查 词")
+                return
+            hits = keyword_lib.find(items, rest)
+            if not hits:
+                yield event.plain_result(f"❓ 没有含「{rest}」的关键词。")
+                return
+            lines = [f"🔍 含「{rest}」的有 {len(hits)} 行：", ""]
+            for i in hits:
+                lines.append(f"第 {i + 1} 行：【{items[i]['keywords']}】")
+                lines.append(f"    → {items[i]['reply']}")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        # ---- 试 ----
+        if sub in ("试", "测试", "test", "预演"):
+            if not rest:
+                yield event.plain_result("❌ 格式：/关键词 试 一句话")
+                return
+            hit = keyword_lib.match(rest, rows)
+            if not hit:
+                yield event.plain_result(f"🔍 这句话不会命中任何一行：{rest}")
+                return
+            i, row = hit
+            yield event.plain_result(
+                f"🔍 会命中第 {i + 1} 行【{row.get('keywords')}】\n"
+                f"    实际回复：\n{row.get('reply')}"
+                + ("" if self._keyword_enabled() else "\n\n⚠️ 总开关是关的，群里不会真的回。")
+            )
+            return
+
+        yield event.plain_result(f"❓ 不认识「{head}」。支持：加 / 改 / 删 / 查 / 试 / 模式 / 开 / 关 / 清空 / 帮助")
 
     @filter.command("名言", alias={"金句", "每日一句", "quote"})
     async def cmd_quote(
