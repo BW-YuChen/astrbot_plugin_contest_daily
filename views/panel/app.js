@@ -108,6 +108,7 @@ const els = {
   btnKwLlmTest: $("btn-kw-llm-test"),
   kwLlmTestInput: $("kw-llm-test-input"),
   kwLlmOut: $("kw-llm-out"),
+  kwLlmLog: $("kw-llm-log"),
 };
 
 /** 面板的本地状态：会话清单、勾选集合、提醒计划、本轮选中的比赛、名言库、缓存 */
@@ -131,6 +132,7 @@ const state = {
       timeout: 8, provider: "custom", providerName: "自定义", needsKey: true,
     },
     llmProviders: [],
+    llmLog: { days: 7, total: 0, hit: 0, miss: 0, error: 0, lastTs: 0 },
     maxRows: 50, maxKeywords: 10, maxKeywordLen: 30, maxReplyLen: 500, platformHint: "",
   },
   kwDraft: [],
@@ -1149,10 +1151,31 @@ function renderLlmHint() {
   } else {
     const key = llm.needsKey === false || localNow ? "本地无需密钥" : `密钥 ${llm.keyMask}`;
     const name = llm.providerName || llm.provider || "";
-    text = `已就绪：${name ? name + " / " : ""}${llm.model} @ ${llm.baseUrl}（${key}，超时 ${llm.timeout} 秒）。只在本地规则没命中时调用。`;
+    text = `已就绪：${name ? name + " / " : ""}${llm.model} @ ${llm.baseUrl}（${key}，超时 ${llm.timeout} 秒）。只在本地规则没命中时调用，判断时会带上每行回答的开头作为语境（群号/链接已抹掉）。`;
   }
   els.kwLlmHint.textContent = text;
   els.kwLlmHint.classList.toggle("warn-text", !llm.enabled || (!llm.ready && !localNow));
+  renderLlmLog();
+}
+
+/** 近 7 天的调用次数：只报数字，明细走 /关键词 记录（避免面板堆一大坨日志）。 */
+function renderLlmLog() {
+  if (!els.kwLlmLog) return;
+  const lg = (state.keywords && state.keywords.llmLog) || {};
+  const total = Number(lg.total || 0);
+  if (!total) {
+    els.kwLlmLog.textContent = "近 7 天还没有调用记录 —— 只有规则没命中、又开着语义兜底时才会记。";
+    return;
+  }
+  const p2 = (x) => String(x).padStart(2, "0");
+  let last = "";
+  if (lg.lastTs) {
+    const d = new Date(Number(lg.lastTs) * 1000);
+    last = `，最近 ${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  }
+  els.kwLlmLog.textContent =
+    `近 ${lg.days || 7} 天调用 ${total} 次（命中 ${lg.hit || 0} / 未命中 ${lg.miss || 0} / 失败 ${lg.error || 0}）`
+    + last + "。记录保留 7 天，明细：/关键词 记录";
 }
 
 /** 面板上「语义兜底」这一组字段的当前值（测试用；不走已保存的配置）。 */
@@ -1247,6 +1270,17 @@ async function doKeywordLlmTest() {
     const data = unwrap(await bridge.apiPost("keyword", body));
     const res = (data && data.result) || {};
     let out = (data && data.message) || "";
+    if (res.understanding) {
+      // 模型把这句话还原成了什么问题 —— 判断跑偏时，看这一行就知道它是怎么想的
+      out += `\n模型的理解：${res.understanding}`;
+    }
+    const local = res.local || null;
+    if (local) {
+      // 这句本身就被本地规则命中过 —— 群里不会调用模型。不说清楚的话，
+      // 用户会拿「含着关键词原字」的句子测出「命中」，误以为模型在理解语义。
+      out += `\n本地规则也命中第 ${local.index + 1} 行【${local.keywords}】 ——`
+        + " 这句话在群里由规则直接回，不会走到模型。";
+    }
     if (res.reply) out += `\n\n命中的回答：\n${res.reply}`;
     out += "\n\n（这是语义判定的结果。群里仍然规则优先 —— 只有规则没命中才会用到它。）";
     if (els.kwLlmOut) els.kwLlmOut.textContent = out.trim();
@@ -1331,6 +1365,9 @@ function applyKeywords(data, onlyHeader) {
       : { enabled: false, ready: false, why: "", baseUrl: "", model: "", keyMask: "", timeout: 8 },
     // 供应商预设：服务端是唯一事实来源（地址、默认模型、去哪申请 Key 都在那儿）
     llmProviders: Array.isArray(data.llmProviders) ? data.llmProviders : [],
+    llmLog: (data.llmLog && typeof data.llmLog === "object")
+      ? data.llmLog
+      : { days: 7, total: 0, hit: 0, miss: 0, error: 0, lastTs: 0 },
     cooldown: Number(data.cooldown || 0),
     items: (data.items || []).map((it) => ({
       keywords: String((it && it.keywords) || ""),

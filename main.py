@@ -174,6 +174,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -229,6 +230,7 @@ except Exception:  # noqa: BLE001  老版本 AstrBot / 桩测试环境没有这�
 
 from .core import keywords as keyword_lib
 from .core import kwllm as kwllm_lib
+from .core import kwlog as kwlog_lib
 from .core import notices as notices_lib
 from .core import render
 from .core import quotes as quote_lib
@@ -672,6 +674,18 @@ class ContestDailyPlugin(Star):
         # 语义兜底的「同一会话最小间隔」：{umo: 上次调用时间戳}
         # 不做这个限制，一个人在群里连发十句就会打十次接口 —— 既烧钱又拖慢。
         self._kw_llm_last: dict = {}
+        # 语义兜底的调用记录（1.9.5）：每次真实调用落一行，保留 7 天，过期自动清
+        self._kw_log_path = os.path.join(self.store.data_dir, "kwllm_calls.jsonl")
+        try:
+            kwlog_lib.prune(self._kw_log_path)  # 启动剪一次：停机久了也能把过期记录清掉
+        except Exception:  # noqa: BLE001 记录功能坏了不能影响启动
+            pass
+        # 同一句话 + 同一张表的结果缓存（1.9.5）：群里重复问同一句，不必重复烧 token
+        self._kw_llm_cache: dict = {}
+        self._kw_llm_cache_ttl = 600        # 秒；表一变 key 就变，不会拿旧表的结果
+        self._kw_llm_cache_max = 200        # 条数上限，超了先丢最旧的
+        # 7 天汇总的缓存：面板每隔几秒拉一次，没必要每次都把日志文件读一遍
+        self._kw_log_sum = None             # (时间戳, 汇总)
         # 手动推送测试（面板按钮 / /推送测试 指令）：全局互斥，防止连点把群刷爆
         self._test_push_lock = asyncio.Lock()
         self._last_push_result: dict | None = None  # 最近一次「推送一轮」的结果（面板展示用）
@@ -1182,11 +1196,95 @@ class ContestDailyPlugin(Star):
         """
         return 5
 
+    @staticmethod
+    def _kw_has_words(text: str) -> bool:
+        """有没有值得模型判断的内容。
+
+        只数**文字**（汉字 / 字母），不数数字：纯表情、纯数字（「666」「2024」）、
+        单个字（「嗯」「哈」）都不值得花一次请求去问 —— 这种消息在群里占多数，
+        先挡掉是最省 token 的一道闸。
+        """
+        n = 0
+        for ch in str(text or ""):
+            if ch.isalpha():  # 汉字与字母都算；数字不算
+                n += 1
+                if n >= 2:
+                    return True
+        return False
+
+    @staticmethod
+    def _kw_table_sig(rows) -> str:
+        """表指纹：表一改缓存就失效，不会拿旧表的结论去回新表的话。"""
+        blob = json.dumps(rows, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
+
+    def _kw_cache_get(self, key):
+        item = self._kw_llm_cache.get(key)
+        if not item:
+            return None
+        ts, res = item
+        if time.time() - ts > self._kw_llm_cache_ttl:
+            self._kw_llm_cache.pop(key, None)
+            return None
+        return res
+
+    def _kw_cache_put(self, key, res) -> None:
+        """只缓存「正常有结论」的结果。故障不缓存 —— 否则一次超时要闷 10 分钟。"""
+        if res.get("error"):
+            return
+        now = time.time()
+        self._kw_llm_cache[key] = (now, res)
+        if len(self._kw_llm_cache) <= self._kw_llm_cache_max:
+            return
+        cutoff = now - self._kw_llm_cache_ttl
+        self._kw_llm_cache = {k: v for k, v in self._kw_llm_cache.items() if v[0] >= cutoff}
+        if len(self._kw_llm_cache) > self._kw_llm_cache_max:
+            keep = sorted(self._kw_llm_cache.items(), key=lambda kv: kv[1][0])[
+                -self._kw_llm_cache_max:
+            ]
+            self._kw_llm_cache = dict(keep)
+
+    def _kw_log(self, text: str, src: str, res: dict, umo: str = "") -> None:
+        """落一条调用记录（保留 7 天）。写失败无感 —— 记录不该影响回复。"""
+        try:
+            kwlog_lib.record(
+                self._kw_log_path,
+                {
+                    "src": src,
+                    "text": str(text or ""),
+                    "umo": str(umo or "")[:80],
+                    "rows": int(res.get("rows") or 0),
+                    "index": res.get("index"),
+                    "ms": int(res.get("ms") or 0),
+                    "error": bool(res.get("error")),
+                    "reason": str(res.get("reason") or "")[:80],
+                    "model": str(res.get("model") or ""),
+                },
+            )
+            self._kw_log_sum = None
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _kw_log_summary(self) -> dict:
+        """近 7 天汇总（30 秒缓存）。面板每次刷新都读文件太浪费，日志也不是实时指标。"""
+        cache = self._kw_log_sum
+        if cache and time.time() - cache[0] < 30:
+            return cache[1]
+        data = kwlog_lib.summary(self._kw_log_path)
+        self._kw_log_sum = (time.time(), data)
+        return data
+
     async def _keyword_llm_fallback(self, text: str, rows: list, umo: str):
         """规则没命中时问一次大模型。返回 `(行下标, 行)` 或 None；**永不抛异常**。
 
-        调用前会检查：开关 → key → 会话间隔。任何一项不满足都只记账、不发请求，
-        原因写进 `_kw_stats["llmSkip"]`，`/关键词 诊断` 里能直接看到。
+        调用前依次检查：开关 → 有没有值得判断的文字 → 缓存 → key → 会话间隔。
+        任何一项不满足都只记账、不发请求，原因写进 `_kw_stats["llmSkip"]`。
+
+        省 token 的四道闸：
+          * 规则命中：根本走不到这里（0 调用、0 延迟）；
+          * 纯表情 / 单字 / 没实质文字：直接跳过；
+          * 同一句话 + 同一张表 10 分钟内问过：复用结论，不再发请求；
+          * 同一会话 5 秒内只问一次。
         """
         st = self._kw_stats
         state = self._keyword_llm_state()
@@ -1201,6 +1299,28 @@ class ContestDailyPlugin(Star):
                 "不会调用模型。面板 ⑦ 区或配置页填上即可；不想用就把它关掉",
             )
             return None
+        if not self._kw_has_words(text):
+            st["llmSkip"] = "没有实质文字（纯表情 / 纯数字 / 单字），不调用模型"
+            st["llmEmpty"] = int(st.get("llmEmpty") or 0) + 1
+            return None
+
+        # 同一句话 + 同一张表问过就复用：群里重复问同一句很常见，
+        # 每次都烧一遍 token 纯属浪费。表改了指纹就变，不会拿旧结论回新表。
+        ckey = (str(text).strip(), self._kw_table_sig(rows))
+        cached = self._kw_cache_get(ckey)
+        if cached is not None:
+            st["llmCache"] = int(st.get("llmCache") or 0) + 1
+            cidx = cached.get("index")
+            if cidx is None:
+                st["llmSkip"] = "同一句话刚问过，结论是「不相关」（缓存）"
+                st["llmLast"] = f"未命中（缓存，{cached.get('ms', 0)} ms）"
+                return None
+            st["llmHits"] += 1
+            st["llmSkip"] = ""
+            st["llmLast"] = f"命中第 {int(cidx) + 1} 行（缓存，{cached.get('ms', 0)} ms）"
+            logger.info(f"[contest_daily] 语义兜底命中第 {int(cidx) + 1} 行（缓存）：{umo}")
+            return int(cidx), rows[int(cidx)]
+
         gap = self._kw_llm_gap()
         now = time.time()
         last = float(self._kw_llm_last.get(umo) or 0.0)
@@ -1226,6 +1346,18 @@ class ContestDailyPlugin(Star):
             st["llmCalls"] += 1
             st["llmSkip"] = f"超过 {hard_timeout} 秒没有响应"
             st["llmLast"] = f"调用失败（>{hard_timeout}s）：超时"
+            self._kw_log(
+                text,
+                "group",
+                {
+                    "rows": len(rows),
+                    "ms": hard_timeout * 1000,
+                    "error": True,
+                    "reason": "超过 %s 秒没有响应" % hard_timeout,
+                    "model": str(cfg.get("model") or ""),
+                },
+                umo,
+            )
             logger.warning(f"[contest_daily] 语义兜底超时（>{hard_timeout}s），已按未命中处理")
             return None
         except Exception as e:  # noqa: BLE001 pick 本身不抛，这里只是双保险
@@ -1233,6 +1365,8 @@ class ContestDailyPlugin(Star):
             return None
 
         st["llmCalls"] += 1
+        self._kw_log(text, "group", res, umo)
+        self._kw_cache_put(ckey, res)
         idx = res.get("index")
         if idx is None:
             st["llmSkip"] = res.get("reason") or "没有命中"
@@ -1326,6 +1460,8 @@ class ContestDailyPlugin(Star):
             # 1.9.4 起连"预设有哪几家"一起带上，面板选完供应商就只差填 Key 了
             "llm": self._keyword_llm_state(),
             "llmProviders": kwllm_lib.provider_list(),
+            # 近 7 天的调用记录汇总（面板只显示次数，明细走 /关键词 记录）
+            "llmLog": self._kw_log_summary(),
             "items": items,
             "rows": len(rows),
             "problems": [{"row": i, "why": why} for i, why in info.get("problems") or []],
@@ -3478,6 +3614,20 @@ class ContestDailyPlugin(Star):
                         "llm": self._keyword_llm_state(),
                     }
                 )
+            # 本地规则会不会先命中？会的话群里根本轮不到模型。这一点必须在
+            # 结果里明说：否则用户拿一句「含着关键词原字」的话来测，看到的永远
+            # 是「命中」，会误以为语义层在起作用，其实只是子串撞上了。
+            local = None
+            try:
+                hit = keyword_lib.match(text, rows, gate=self._keyword_word_gate())
+                if hit:
+                    local = {
+                        "index": int(hit[0]),
+                        "keywords": str((hit[1] or {}).get("keywords") or ""),
+                    }
+            except Exception:  # noqa: BLE001 测试动作不能因为这一步挂掉
+                local = None
+
             cfg = self._keyword_llm_cfg()
             # 面板上还没保存的临时参数优先（这样「改完直接试」才有意义）
             for field in ("baseUrl", "model"):
@@ -3491,7 +3641,11 @@ class ContestDailyPlugin(Star):
                 cfg["apiKey"] = tmp_key.strip()
 
             try:
-                res = await asyncio.to_thread(kwllm_lib.pick, text, rows, cfg)
+                # explain=True 只在这里用：多花二十来个 token 换一句「模型认为这句
+                # 在问什么」，方便核对它的理解对不对；群里正式调用不开这个。
+                res = await asyncio.to_thread(
+                    kwllm_lib.pick, text, rows, cfg, explain=True
+                )
             except Exception as e:  # noqa: BLE001 pick 本身不抛，双保险
                 return _jresp(
                     {
@@ -3500,6 +3654,7 @@ class ContestDailyPlugin(Star):
                         "llm": self._keyword_llm_state(),
                     }
                 )
+            self._kw_log(text, "test", res)
             idx = res.get("index")
             out = {
                 "ok": True,
@@ -3511,6 +3666,8 @@ class ContestDailyPlugin(Star):
                     "answer": res.get("answer") or "",
                     "reason": res.get("reason") or "",
                     "error": bool(res.get("error")),
+                    "understanding": res.get("understanding") or "",
+                    "local": local,
                     "ms": int(res.get("ms") or 0),
                 },
             }
@@ -4404,7 +4561,7 @@ class ContestDailyPlugin(Star):
                 f"语义兜底（大模型）：{_llm_brief()}",
                 "加：/关键词 加 词1,词2 = 回答",
                 "改：/关键词 改 词 = 新回答　删：/关键词 删 词",
-                "诊断：/关键词 诊断",
+                "诊断：/关键词 诊断　记录：/关键词 记录",
             ]
             return "\n".join(lines)
 
@@ -4441,6 +4598,32 @@ class ContestDailyPlugin(Star):
             yield event.plain_result("⛔ 已暂停关键词回复 —— 群里说话不会再触发任何回复")
             return
 
+        # ---- 调用记录（1.9.5）----
+        # 每次真实调用都落盘保留 7 天，这里只回最近 10 条摘要 —— 排错时不用去翻文件。
+        if sub in ("记录", "log", "logs", "调用记录"):
+            recs = kwlog_lib.tail(self._kw_log_path, 10)
+            if not recs:
+                yield event.plain_result(
+                    "📄 近 7 天还没有调用记录（只有规则没命中、又开着语义兜底时才会记）"
+                )
+                return
+            lines = ["📄 最近 10 次语义兜底调用（记录保留 7 天）"]
+            for r in recs:
+                idx = r.get("index")
+                if r.get("error"):
+                    outcome = "失败：" + (r.get("reason") or "未知原因")
+                elif idx is None:
+                    outcome = "未命中"
+                else:
+                    outcome = f"命中第 {int(idx) + 1} 行"
+                text = " ".join(str(r.get("text") or "").split())[:24]
+                lines.append(
+                    f"· {kwlog_lib.fmt_ts(r.get('ts'))}　{outcome}"
+                    f"（{int(r.get('ms') or 0)} ms）　{text}"
+                )
+            yield event.plain_result("\n".join(lines))
+            return
+
         # ---- 诊断（1.9.1）----
         # 「配了不回」最难的是分不清「消息没到插件」还是「到了但没命中」。
         # 这里把本进程的计数和最近一次跳过原因直接摊开，一句话就能定位。
@@ -4465,6 +4648,16 @@ class ContestDailyPlugin(Star):
                 lines.append(
                     f"· 语义兜底调用：{st.get('llmCalls', 0)} 次，命中 {st.get('llmHits', 0)} 次"
                     + (f"；最近一次：{st['llmLast']}" if st.get("llmLast") else "")
+                )
+                lines.append(
+                    f"· 省下的调用：缓存复用 {st.get('llmCache', 0)} 次"
+                    f"，纯表情/单字跳过 {st.get('llmEmpty', 0)} 次"
+                )
+                _lg = self._kw_log_summary()
+                lines.append(
+                    f"· 近 {_lg['days']} 天记录：{_lg['total']} 次"
+                    f"（命中 {_lg['hit']} / 未命中 {_lg['miss']} / 失败 {_lg['error']}）"
+                    + (f"，最近 {kwlog_lib.fmt_ts(_lg['lastTs'])}" if _lg["lastTs"] else "")
                 )
             probs = info.get("problems") or []
             if probs:
