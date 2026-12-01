@@ -41,12 +41,25 @@
 「@机器人」的消息交给适配器，需要单独申请「群聊消息」权限；协议端（NapCat / aiocqhttp）
 默认就能收到全部群消息。收不到消息时本功能不会报错，只是永远不触发 ——
 日志与面板里都留了提示，别让用户对着配置干着急。
+
+分词门槛（1.9.2）
+    纯粹的**子串**匹配有个固有问题：它看不出「这两个字是不是一个词」，
+    于是短关键词会被更长的词吞掉，机器在不相关的句子上答非所问。
+
+    所以默认加了一道门槛：关键词的命中区间必须落在**词元边界**上，
+    也就是「这个词要作为独立的词出现」。切词用内置词表做正向最大匹配
+    （`core/segmenter.py`），零第三方依赖。单字关键词不做门槛 ——
+    单字谈不上被吞掉，加上去等于把它废掉。
+
+    这道门槛可以关（配置项 `keyword_word_gate`），关掉即退回纯子串匹配。
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
+
+from . import segmenter as _seg
 
 # 表格的硬上限：再多就该改用固定回复模板了，面板/指令也会卡住
 MAX_ROWS = 50
@@ -292,36 +305,74 @@ def duplicates(rows) -> dict[str, list[int]]:
     return {k: v for k, v in seen.items() if len(v) > 1}
 
 
-def row_matches(row, hay: str) -> bool:
+def make_boundary(hay: str, gate: bool = True):
+    """为一段文本建词边界索引；返回 None 表示「不用门槛」（走子串匹配）。
+
+    三种情况会退化成子串：
+      * 调用方显式关了门槛（配置项 `keyword_word_gate`）；
+      * 词表没加载成功（文件缺失 / 损坏）—— 不能因为词表坏了就整个功能不工作；
+      * 文本为空。
+
+    一条消息只调一次，把结果传给 `row_matches`，不要在关键词循环里重复切词。
+    """
+    if not gate or not hay:
+        return None
+    try:
+        if not _seg.available():
+            return None
+        return _seg.Boundary(_seg.cut(hay))
+    except Exception:  # noqa: BLE001 切词出岔子也不该让关键词功能崩掉
+        return None
+
+
+def gate_status() -> dict:
+    """诊断用：分词门槛现在是开是关、词表有多少词。"""
+    try:
+        st = _seg.status()
+    except Exception as e:  # noqa: BLE001
+        return {"available": False, "words": 0, "error": f"{type(e).__name__}: {e}"}
+    return st
+
+
+def row_matches(row, hay: str, boundary=None) -> bool:
     """单行是否命中（`hay` 必须是已 `normalize()` 的文本）。
 
     与 / 或两种口径：
-      * `any`（默认）：任意一个关键词是子串即可；
+      * `any`（默认）：任意一个关键词出现即可；
       * `all`：**所有**关键词都要出现（顺序不限、位置不限）——
         「新生赛 与 地点」这样配，只问「新生赛什么时候」不会误答。
+
+    `boundary` 是 `make_boundary()` 的返回值：给了就要求关键词落在词边界上，
+    不给则退回纯子串匹配。
     """
     words = [normalize(k) for k in split_keywords(row.get("keywords"))]
     words = [w for w in words if w]
     if not words:
         return False
-    hits = [w in hay for w in words]
+    if boundary is None:
+        hits = [w in hay for w in words]
+    else:
+        hits = [boundary.contains(hay, w) for w in words]
     if norm_mode(row.get("mode")) == MODE_ALL:
         return all(hits)
     return any(hits)
 
 
-def match(text, rows) -> tuple[int, dict] | None:
+def match(text, rows, gate: bool = True) -> tuple[int, dict] | None:
     """一段群聊文本命中了哪一行？返回 `(行下标, 行)`；没命中返回 None。
 
-    口径：归一化后**子串**匹配（大小写 / 全角半角不敏感），按逻辑关系（与/或）判断，
+    口径：归一化后匹配（大小写 / 全角半角不敏感），按逻辑关系（与/或）判断，
     按表格顺序取第一个命中的行（一条消息最多回一次）。
-    空文本 / 空表直接 None，不抛异常。
+
+    `gate=True`（默认）时要求关键词作为独立的词出现，避免被更长的词吞掉；
+    `gate=False` 退回纯子串匹配。空文本 / 空表直接 None，不抛异常。
     """
     hay = normalize(text)
     if not hay:
         return None
+    boundary = make_boundary(hay, gate)
     for i, row in enumerate(rows or []):
-        if row_matches(row, hay):
+        if row_matches(row, hay, boundary):
             return i, row
     return None
 

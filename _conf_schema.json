@@ -262,6 +262,12 @@
       }
     }
   },
+  "keyword_word_gate": {
+    "description": "分词门槛（关键词要作为独立的词出现）",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开。开启后短关键词不会被更长的词吞掉，只有真正作为独立的词出现才回复。关掉退回纯子串匹配（任何位置出现就回）。"
+  },
   "keyword_reply_cooldown": {
     "description": "同一会话同一个关键词的冷却（秒）",
     "type": "int",

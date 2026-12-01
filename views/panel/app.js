@@ -84,6 +84,8 @@ const els = {
   kwPlatformHint: $("kw-platform-hint"),
   kwDirty: $("kw-dirty"),
   kwEnabled: $("kw-enabled"),
+  kwGate: $("kw-gate"),
+  kwGateHint: $("kw-gate-hint"),
   btnKwAdd: $("btn-kw-add"),
   btnKwReload: $("btn-kw-reload"),
   btnKwSave: $("btn-kw-save"),
@@ -107,6 +109,7 @@ const state = {
   noticeDraft: [],
   keywords: {
     enabled: false, paused: false, cooldown: 30, items: [], problems: [],
+    wordGate: true, segmenter: {},
     maxRows: 50, maxKeywords: 10, maxKeywordLen: 30, maxReplyLen: 500, platformHint: "",
   },
   kwDraft: [],
@@ -948,6 +951,48 @@ function renderKeywords() {
  *   * 暂停中 —— 表里有多少行都不会生效；
  *   * 有不完整的行 —— 缺回答的行运行时会静默跳过。
  */
+/**
+ * 分词门槛的状态与开关（1.9.2）。
+ *
+ * 门槛的作用是让关键词「作为独立的词出现」才算命中，避免短词被更长的词吞掉。
+ * 词表随插件内置，但万一文件缺失 / 损坏，运行时会静默退回子串匹配 ——
+ * 这种「看起来开了其实没开」的状态必须在面板上说出来。
+ */
+function renderGateHint() {
+  const kw = state.keywords || {};
+  const seg = kw.segmenter || {};
+  if (els.kwGate) els.kwGate.checked = kw.wordGate !== false;
+  if (!els.kwGateHint) return;
+  let text = "";
+  if (kw.wordGate === false) {
+    text = "分词门槛已关闭：关键词只要在句子里连续出现就会回复（短词可能被更长的词吞掉）。";
+  } else if (!seg.available) {
+    text = `分词门槛已开启，但词表不可用（${seg.error || "未知原因"}），实际按子串匹配。`;
+  } else {
+    text = `分词门槛已开启：内置词表 ${Number(seg.words || 0).toLocaleString()} 词，关键词需作为独立的词出现。`;
+  }
+  els.kwGateHint.textContent = text;
+  els.kwGateHint.classList.toggle("warn-text", kw.wordGate === false || !seg.available);
+}
+
+async function doKeywordGate() {
+  const want = !!(els.kwGate && els.kwGate.checked);
+  clearBannerIn(els.kwBanner);
+  try {
+    const data = unwrap(await bridge.apiPost("keyword", { action: "gate", enabled: want }));
+    if (data && data.keywords) applyKeywords(data.keywords, kwIsDirty());
+    if (!data || data.ok === false) {
+      if (els.kwGate) els.kwGate.checked = !want;
+      bannerIn(els.kwBanner, "err", (data && data.message) || "分词门槛没有生效");
+    } else {
+      bannerIn(els.kwBanner, "ok", data.message || "已切换");
+    }
+  } catch (e) {
+    if (els.kwGate) els.kwGate.checked = !want;
+    bannerIn(els.kwBanner, "err", "切换失败：" + errText(e));
+  }
+}
+
 function renderKwStatus() {
   if (!els.kwStatus) return;
   const kw = state.keywords || {};
@@ -971,6 +1016,8 @@ function applyKeywords(data, onlyHeader) {
     enabled: !!data.enabled,
     paused: !!data.paused,
     problems: Array.isArray(data.problems) ? data.problems : [],
+    wordGate: data.wordGate !== false,
+    segmenter: (data.segmenter && typeof data.segmenter === "object") ? data.segmenter : {},
     cooldown: Number(data.cooldown || 0),
     items: (data.items || []).map((it) => ({
       keywords: String((it && it.keywords) || ""),
@@ -986,6 +1033,7 @@ function applyKeywords(data, onlyHeader) {
     platformHint: data.platformHint || "",
   };
   if (els.kwEnabled) els.kwEnabled.checked = !!state.keywords.enabled;
+  renderGateHint();
   if (els.kwPlatformHint) {
     els.kwPlatformHint.textContent = state.keywords.platformHint || "";
     els.kwPlatformHint.classList.toggle("show", !!state.keywords.platformHint);
@@ -1475,6 +1523,7 @@ function selectAll(pred) {
   if (els.btnKwSave) els.btnKwSave.addEventListener("click", doKeywordSave);
   if (els.btnKwTest) els.btnKwTest.addEventListener("click", doKeywordTest);
   if (els.kwEnabled) els.kwEnabled.addEventListener("change", doKeywordToggle);
+  if (els.kwGate) els.kwGate.addEventListener("change", doKeywordGate);
   if (els.kwTestInput) {
     els.kwTestInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {

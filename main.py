@@ -1098,6 +1098,17 @@ class ContestDailyPlugin(Star):
         except Exception:  # noqa: BLE001
             return True
 
+    def _keyword_word_gate(self) -> bool:
+        """是否要求关键词作为「独立的词」出现（默认开，1.9.2）。
+
+        关掉就退回纯子串匹配 —— 那是 1.9.1 之前的行为，短关键词会被更长的词吞掉。
+        留这个开关是给「我就是要子串」的人一条退路，不是推荐的默认值。
+        """
+        try:
+            return bool(self._cfg("keyword_word_gate", True))
+        except Exception:  # noqa: BLE001
+            return True
+
     def _keyword_rows(self) -> list:
         """运行用的行（已清洗、缺回答的坏行已丢）。任何异常都退回空表，绝不让监听器崩。"""
         try:
@@ -1161,6 +1172,8 @@ class ContestDailyPlugin(Star):
             "paused": self._keyword_paused(),
             "cooldown": self._keyword_cooldown(),
             "stopLlm": self._keyword_stop_llm(),
+            "wordGate": self._keyword_word_gate(),
+            "segmenter": keyword_lib.gate_status(),
             "items": items,
             "rows": len(rows),
             "problems": [{"row": i, "why": why} for i, why in info.get("problems") or []],
@@ -1951,7 +1964,7 @@ class ContestDailyPlugin(Star):
             except Exception:  # noqa: BLE001
                 pass
 
-            hit = keyword_lib.match(text, rows)
+            hit = keyword_lib.match(text, rows, gate=self._keyword_word_gate())
             if not hit:
                 st["lastSkip"] = "没有命中任何一行"
                 logger.debug(
@@ -3071,7 +3084,7 @@ class ContestDailyPlugin(Star):
         if action in ("test", "测试"):
             text = str(params.get("text") or "")
             try:
-                hit = keyword_lib.match(text, self._keyword_rows())
+                hit = keyword_lib.match(text, self._keyword_rows(), gate=self._keyword_word_gate())
             except Exception as e:  # noqa: BLE001
                 return _jresp({"ok": False, "message": f"匹配失败：{type(e).__name__}: {e}", "keywords": panel})
             if not hit:
@@ -3117,11 +3130,32 @@ class ContestDailyPlugin(Star):
             logger.info(f"[contest_daily] 面板{'暂停' if not want else '恢复'}关键词回复")
             return _jresp({"ok": True, "message": msg, "keywords": panel})
 
+        if action in ("gate", "门槛", "分词"):
+            raw = params.get("enabled")
+            if isinstance(raw, bool):
+                want = raw
+            else:
+                want = str(raw).strip().lower() in ("1", "true", "on", "yes", "开", "开启")
+            why = await asyncio.to_thread(self._set_cfg_value, "keyword_word_gate", want)
+            panel = self._panel_keywords()
+            if why:
+                return _jresp({"ok": False, "message": why, "keywords": panel})
+            if want:
+                seg = keyword_lib.gate_status()
+                if not seg.get("available"):
+                    msg = f"已开启分词门槛，但词表不可用（{seg.get('error') or '未知原因'}），实际仍按子串匹配"
+                else:
+                    msg = f"已开启分词门槛：关键词需作为独立的词出现（内置词表 {seg.get('words', 0):,} 词）"
+            else:
+                msg = "已关闭分词门槛 —— 关键词只要在句子里连续出现就会回复"
+            logger.info(f"[contest_daily] 面板{'开启' if want else '关闭'}分词门槛")
+            return _jresp({"ok": True, "message": msg, "keywords": panel})
+
         if action not in ("save", "保存", "set"):
             return _jresp(
                 {
                     "ok": False,
-                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / test）",
+                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / gate / test）",
                     "keywords": panel,
                 }
             )
@@ -3937,6 +3971,15 @@ class ContestDailyPlugin(Star):
         def _state() -> str:
             return "✅ 已开启" if self._keyword_enabled() else "⛔ 已暂停（/关键词 开 恢复）"
 
+        def _gate() -> str:
+            """分词门槛的一行状态 —— 诊断时要能看出「门槛到底在不在跑」。"""
+            if not self._keyword_word_gate():
+                return "关闭（纯子串匹配，短词会被更长的词吞掉）"
+            st = keyword_lib.gate_status()
+            if not st.get("available"):
+                return f"已开但词表不可用（{st.get('error') or '未知原因'}），实际走子串匹配"
+            return f"开启（内置词表 {st.get('words', 0):,} 词）"
+
         def _brief(text: str, n: int = 40) -> str:
             one = " ".join(str(text or "").split())
             return one if len(one) <= n else one[:n] + "…"
@@ -4009,6 +4052,7 @@ class ContestDailyPlugin(Star):
                 f"· 表：共 {info.get('total', 0)} 行，可用 {len(info.get('usable') or [])} 行"
                 + (f"，另有 {unusable} 行不完整" if unusable else ""),
                 f"· 冷却：{self._keyword_cooldown()} 秒",
+                f"· 分词门槛：{_gate()}",
                 f"· 本进程收到：{st.get('seen', 0)} 条消息（群 {st.get('group', 0)}）"
                 f"，命中并回复 {st.get('hit', 0)} 次",
             ]
@@ -4220,7 +4264,7 @@ class ContestDailyPlugin(Star):
             if not rest:
                 yield event.plain_result("❌ 格式：/关键词 试 一句话")
                 return
-            hit = keyword_lib.match(rest, rows)
+            hit = keyword_lib.match(rest, rows, gate=self._keyword_word_gate())
             if not hit:
                 yield event.plain_result(f"🔍 这句话不会命中任何一行：{rest}")
                 return
