@@ -9,8 +9,9 @@
 
 记什么、不记什么
 ----------------
-只记判断所需的最小信息：时间、来源（群 / 面板测试）、消息（截断）、行号、耗时、
-失败原因、模型名。**不记**密钥、请求头、完整回答 —— 排错用不上，留下反而是负担。
+只记判断所需的最小信息：时间、来源（群 / 面板测试 / 命中复核）、消息（截断）、行号、
+耗时、是否拦下（`keep`）、失败原因、模型名。**不记**密钥、请求头、完整回答 ——
+排错用不上，留下反而是负担。
 
 文件位置
 --------
@@ -171,9 +172,19 @@ def tail(path: str, limit: int = 20) -> list[dict]:
 
 
 def summary(path: str) -> dict:
-    """7 天窗口内的汇总：总次数、命中、未命中、失败、最近一次时间。"""
+    """7 天窗口内的汇总。**兜底 / 复核 / 面板测试分开记**，别混成一个「命中率」。
+
+      * 兜底（`src=group`）：hit 命中 / miss 未命中；
+      * 复核（`src=review`）：review 通过 / veto 拦下；
+      * 面板测试（`src=test` / `test_review`）：只计 `tested`，不进群里的命中率 ——
+        否则用户自己在面板上点几次，就会把「兜底命中率」搅得看不懂；
+      * 失败（任何 src 的 `error`）：err。
+
+    复核的 `keep=None`（模型没给 1/0，按规则回）既不算通过也不算拦下 —— 那实质上
+    就是「这次白问了」，归到 err 里更贴近用户看到的「失败」次数。
+    """
     cutoff = _cutoff()
-    total = hit = miss = err = 0
+    total = hit = miss = err = reviewed = veto = tested = 0
     last_ts = 0
     try:
         with _lock:
@@ -194,8 +205,18 @@ def summary(path: str) -> dict:
                         continue
                     total += 1
                     last_ts = max(last_ts, int(ts))
+                    src = str(rec.get("src") or "")
                     if rec.get("error"):
                         err += 1
+                    elif src in ("test", "test_review"):
+                        tested += 1
+                    elif src == "review":
+                        if rec.get("keep") is True:
+                            reviewed += 1
+                        elif rec.get("keep") is False:
+                            veto += 1
+                        else:
+                            err += 1
                     elif rec.get("index") is None:
                         miss += 1
                     else:
@@ -208,6 +229,9 @@ def summary(path: str) -> dict:
         "hit": hit,
         "miss": miss,
         "error": err,
+        "review": reviewed,
+        "veto": veto,
+        "tested": tested,
         "lastTs": last_ts,
     }
 

@@ -669,6 +669,9 @@ class ContestDailyPlugin(Star):
             "llmHits": 0,
             "llmLast": "",
             "llmSkip": "",
+            # 命中复核（1.9.6）：规则命中后问模型的次数里，通过几次、拦下几次
+            "llmReview": 0,
+            "llmVeto": 0,
         }
         self._kw_noted: set = set()  # 跳过原因只提示一次，别把日志刷爆
         # 语义兜底的「同一会话最小间隔」：{umo: 上次调用时间戳}
@@ -1140,7 +1143,7 @@ class ContestDailyPlugin(Star):
             logger.debug(f"[contest_daily] 读关键词表失败（按空表处理）: {type(e).__name__}: {e}")
             return []
 
-    # ---------------------------------------------------------------- 语义兜底（1.9.3）
+    # ---------------------------------------------------------------- 语义层（1.9.3 / 1.9.6）
     #
     # 规则匹配只认字面，表里写「省赛」就撞不上「省级比赛」。这一层在**规则没命中之后**
     # 才问一次大模型，让它判断这句话是不是在说表里某一行。
@@ -1150,16 +1153,33 @@ class ContestDailyPlugin(Star):
     #   * 模型会抽风、会超时、会被额度卡住 —— 只有把它放在兜底位置，
     #     它挂了也只是「少一个加分项」，不会让整个关键词功能瘫掉。
     #
+    # 1.9.6 补上另一半：**命中复核**。只做兜底的话模型永远没机会纠正规则的错判 ——
+    # 「英雄联盟浙江省赛」撞上「省赛」，机器人就把程序设计竞赛的介绍发进问电竞的群。
+    # 复核只判一行、只回一个数，失败一律按规则回（fail-open）。
+    #
     # 配置项（`_conf_schema.json`）：
     #   keyword_llm_enabled / keyword_llm_api_key / keyword_llm_base_url
-    #   keyword_llm_model  / keyword_llm_timeout
+    #   keyword_llm_model  / keyword_llm_timeout / keyword_llm_review
 
     def _keyword_llm_enabled(self) -> bool:
-        """语义兜底总开关。**默认关** —— 它会产生费用与延迟，必须由用户显式打开。"""
+        """语义层总开关。**默认关** —— 它会产生费用与延迟，必须由用户显式打开。"""
         try:
             return bool(self._cfg("keyword_llm_enabled", False))
         except Exception:  # noqa: BLE001
             return False
+
+    def _keyword_llm_review_enabled(self) -> bool:
+        """规则命中后要不要让模型复核。**默认开**（1.9.6）。
+
+        默认开，是因为它才是「AI 能左右回答」的那一半：只做兜底的话，规则一旦字面撞词
+        （「英雄联盟浙江省赛」撞上「省赛」），模型连看一眼的机会都没有。
+        代价可控 —— 复核只送命中的**一行**，且同一句话 + 同一行 10 分钟内只问一次。
+        真在意那点延迟就把它关掉，规则命中即回。
+        """
+        try:
+            return bool(self._cfg("keyword_llm_review", True))
+        except Exception:  # noqa: BLE001
+            return True
 
     def _keyword_llm_cfg(self) -> dict:
         """把四个配置项收成一个 dict，顺手做清洗（超时夹范围、地址去尾斜杠）。"""
@@ -1175,6 +1195,9 @@ class ContestDailyPlugin(Star):
 
         `why` 是给用户看的 —— 「开了却不生效」的两种典型（没填 key、没开总开关）
         必须在界面上直说，否则用户只能对着一句不回的消息发愣。
+
+        `review` 是「规则命中后复核」这个子开关（1.9.6）。它单独一个字段而不是并进
+        `enabled`：总开关关着时它照样记着用户的勾选，下次打开总开关不用重新设。
         """
         st = kwllm_lib.status(self._keyword_llm_cfg())
         enabled = self._keyword_llm_enabled()
@@ -1184,7 +1207,13 @@ class ContestDailyPlugin(Star):
             why = "已开启，但还没填 API Key"
         else:
             why = ""
-        st.update({"enabled": enabled, "why": why})
+        st.update(
+            {
+                "enabled": enabled,
+                "why": why,
+                "review": self._keyword_llm_review_enabled(),
+            }
+        )
         return st
 
     @staticmethod
@@ -1218,6 +1247,20 @@ class ContestDailyPlugin(Star):
         blob = json.dumps(rows, ensure_ascii=False, sort_keys=True)
         return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
 
+    @staticmethod
+    def _kw_row_sig(row) -> str:
+        """单行指纹（复核用）：只算这一行的关键词与回答。
+
+        不复用 `_kw_table_sig` —— 复核只关心命中那一行，别的行改了结论照样成立；
+        用整表指纹会让「表里加了一行」把所有复核缓存一起作废。
+        """
+        row = row or {}
+        blob = json.dumps(
+            [str(row.get("keywords") or ""), str(row.get("reply") or "")],
+            ensure_ascii=False,
+        )
+        return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]
+
     def _kw_cache_get(self, key):
         item = self._kw_llm_cache.get(key)
         if not item:
@@ -1245,22 +1288,27 @@ class ContestDailyPlugin(Star):
             self._kw_llm_cache = dict(keep)
 
     def _kw_log(self, text: str, src: str, res: dict, umo: str = "") -> None:
-        """落一条调用记录（保留 7 天）。写失败无感 —— 记录不该影响回复。"""
+        """落一条调用记录（保留 7 天）。写失败无感 —— 记录不该影响回复。
+
+        `src`：`group` 群里兜底 / `test` 面板测试 / `review` 规则命中后的复核 /
+        `test_review` 面板上测的那次复核。带 `keep` 的结果（复核）才记这个字段，
+        `/关键词 记录` 据此把「拦下」标出来。
+        """
         try:
-            kwlog_lib.record(
-                self._kw_log_path,
-                {
-                    "src": src,
-                    "text": str(text or ""),
-                    "umo": str(umo or "")[:80],
-                    "rows": int(res.get("rows") or 0),
-                    "index": res.get("index"),
-                    "ms": int(res.get("ms") or 0),
-                    "error": bool(res.get("error")),
-                    "reason": str(res.get("reason") or "")[:80],
-                    "model": str(res.get("model") or ""),
-                },
-            )
+            rec = {
+                "src": src,
+                "text": str(text or ""),
+                "umo": str(umo or "")[:80],
+                "rows": int(res.get("rows") or 0),
+                "index": res.get("index"),
+                "ms": int(res.get("ms") or 0),
+                "error": bool(res.get("error")),
+                "reason": str(res.get("reason") or "")[:80],
+                "model": str(res.get("model") or ""),
+            }
+            if "keep" in (res or {}):
+                rec["keep"] = res.get("keep")
+            kwlog_lib.record(self._kw_log_path, rec)
             self._kw_log_sum = None
         except Exception:  # noqa: BLE001
             pass
@@ -1280,8 +1328,8 @@ class ContestDailyPlugin(Star):
         调用前依次检查：开关 → 有没有值得判断的文字 → 缓存 → key → 会话间隔。
         任何一项不满足都只记账、不发请求，原因写进 `_kw_stats["llmSkip"]`。
 
-        省 token 的四道闸：
-          * 规则命中：根本走不到这里（0 调用、0 延迟）；
+        省 token 的四道闸（这条兜底路径）：
+          * 规则命中：根本走不到这里（命中后由 `_keyword_llm_review` 单行复核接手）；
           * 纯表情 / 单字 / 没实质文字：直接跳过；
           * 同一句话 + 同一张表 10 分钟内问过：复用结论，不再发请求；
           * 同一会话 5 秒内只问一次。
@@ -1389,6 +1437,130 @@ class ContestDailyPlugin(Star):
             f"（{res.get('ms', 0)} ms，模型回了 {res.get('answer') or '?'}）：{umo}"
         )
         return int(idx), row
+
+    def _kw_review_apply(self, res: dict, row: dict, ms: int, cache: bool = False):
+        """把一次复核结果落成「按规则回 / 拦下不回」，顺带记账。返回 True/False/None。"""
+        st = self._kw_stats
+        keep = (res or {}).get("keep")
+        kws = str((row or {}).get("keywords") or "")
+        idx = (res or {}).get("index")
+        where = f"第 {int(idx) + 1} 行「{kws}」" if idx is not None else f"「{kws}」"
+        tail = f"{ms} ms" + ("，缓存" if cache else "")
+
+        if keep is True:
+            st["llmReview"] = int(st.get("llmReview") or 0) + 1
+            st["llmSkip"] = ""
+            st["llmLast"] = f"复核通过{where}（{tail}）"
+            logger.debug(f"[contest_daily] 命中复核通过{where}（{tail}）")
+            return True
+
+        if keep is False:
+            st["llmVeto"] = int(st.get("llmVeto") or 0) + 1
+            st["llmSkip"] = f"规则命中「{kws}」，但模型判断这句不是在问这件事 —— 已拦下，不回"
+            st["llmLast"] = f"复核拦下{where}（{tail}）"
+            logger.info(
+                f"[contest_daily] 命中复核**拦下**{where}（{tail}）："
+                f"模型认为这句问的是别的事，已跳过本次回复"
+            )
+            return False
+
+        # keep=None：没结论。**按规则回** —— 接口抖一下不该让机器人变哑巴。
+        why = str((res or {}).get("reason") or "模型没给出 1 或 0")
+        st["llmSkip"] = f"复核没结论（{why}）—— 已按规则回"
+        st["llmLast"] = f"复核没结论（{tail}）：{why}"
+        log = logger.warning if (res or {}).get("error") else logger.debug
+        log(f"[contest_daily] 命中复核没结论（{tail}）：{why} —— 已按规则回")
+        return None
+
+    async def _keyword_llm_review(self, text: str, row: dict, index: int, umo: str):
+        """规则已经命中，让模型确认一次「这句问的是不是这一行」。**永不抛异常**。
+
+        返回：
+          * `True`  —— 接得住，按规则回；
+          * `False` —— 模型明确否决，这一句**不回**；
+          * `None`  —— 没结论（开关关 / 没 key / 限流 / 超时 / 输出胡话），**按规则回**。
+
+        为什么失败要 fail-open：复核是加一道保险，不是换一条命脉。接口一抖就不回话，
+        比偶尔回错一句更糟 —— 群里只会看到机器人莫名其妙地不吭声。
+
+        省 token 的做法与兜底一致：只送命中的**那一行**（不是全部 50 行）、同一句话 +
+        同一行 10 分钟内只问一次、同一个会话 5 秒内只问一次。
+        """
+        st = self._kw_stats
+        if not self._keyword_llm_review_enabled():
+            st["llmSkip"] = "规则命中了，「命中后复核」关着 —— 直接按规则回"
+            return None
+        state = self._keyword_llm_state()
+        if not state.get("enabled"):
+            return None  # 总开关关着，不必再重复提示
+        if not state.get("ready"):
+            st["llmSkip"] = "「命中后复核」开着，但还没填 API Key —— 按规则回"
+            return None
+        if not self._kw_has_words(text):
+            st["llmSkip"] = "没有实质文字（纯表情 / 纯数字 / 单字），不做复核"
+            return None
+
+        ckey = ("review", str(text).strip(), self._kw_row_sig(row))
+        cached = self._kw_cache_get(ckey)
+        if cached is not None:
+            st["llmCache"] = int(st.get("llmCache") or 0) + 1
+            # 行号用**当前**的：表里插了一行，同一行的下标会变，缓存里的旧下标只用于显示
+            cached = dict(cached)
+            cached["index"] = int(index)
+            return self._kw_review_apply(cached, row, int(cached.get("ms") or 0), cache=True)
+
+        gap = self._kw_llm_gap()
+        now = time.time()
+        last = float(self._kw_llm_last.get(umo) or 0.0)
+        if gap and now - last < gap:
+            st["llmSkip"] = (
+                f"同一会话 {gap} 秒内只问一次模型（还剩 {int(gap - (now - last))}s）"
+                " —— 先按规则回"
+            )
+            return None
+        self._kw_llm_last[umo] = now
+        if len(self._kw_llm_last) > 2000:
+            cutoff = now - 3600
+            self._kw_llm_last = {k: v for k, v in self._kw_llm_last.items() if v >= cutoff}
+
+        cfg = self._keyword_llm_cfg()
+        hard_timeout = kwllm_lib.clamp_timeout(cfg.get("timeout")) + 1
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(kwllm_lib.review, text, row, cfg),
+                timeout=hard_timeout,
+            )
+        except asyncio.TimeoutError:
+            st["llmCalls"] += 1
+            st["llmSkip"] = f"复核超过 {hard_timeout} 秒没有响应 —— 已按规则回"
+            st["llmLast"] = f"复核超时（>{hard_timeout}s）"
+            self._kw_log(
+                text,
+                "review",
+                {
+                    "index": int(index),
+                    "rows": 1,
+                    "ms": hard_timeout * 1000,
+                    "error": True,
+                    "reason": f"超过 {hard_timeout} 秒没有响应",
+                    "model": str(cfg.get("model") or ""),
+                    "keep": None,
+                },
+                umo,
+            )
+            logger.warning(f"[contest_daily] 命中复核超时（>{hard_timeout}s），已按规则回")
+            return None
+        except Exception as e:  # noqa: BLE001 review 本身不抛，这里只是双保险
+            st["llmSkip"] = f"复核异常（{type(e).__name__}: {e}）—— 已按规则回"
+            return None
+
+        st["llmCalls"] += 1
+        res = dict(res or {})
+        res["index"] = int(index)   # 记录里要能看出复核的是哪一行
+        res["rows"] = 1
+        self._kw_log(text, "review", res, umo)
+        self._kw_cache_put(ckey, res)
+        return self._kw_review_apply(res, row, int(res.get("ms") or 0))
 
     def _set_cfg_value(self, key: str, value) -> str:
         """写一个配置项并落盘；返回错误文案（空串 = 成功）。面板/指令改配置都走这里。"""
@@ -2200,6 +2372,11 @@ class ContestDailyPlugin(Star):
         绝不连发几条把群刷屏。默认随后 `stop_event()`，免得大模型把同一句话再答一遍
         （不想要就关掉 `keyword_reply_stop_llm`，让它只作为「多一句提示」）。
 
+        1.9.6 起，**规则命中的那一刻还不算数**：开了语义判断 + 复核时，先把这句话和命中
+        那一行送模型确认一次；模型说「不是这件事」就整句不回（见 `_keyword_llm_review`）。
+        这让「英雄联盟浙江省赛」撞上表里的「省赛」时，不会再拿程序设计竞赛的介绍去接话 ——
+        只做兜底的话，模型永远没机会纠正规则的错判。
+
         ⚠️ **前提条件**：机器人得先能收到群里的**普通消息**。QQ 官方机器人默认只把
         「@机器人」的消息交给适配器，需要在开放平台申请「群聊消息」权限；协议端
         （NapCat / aiocqhttp）默认就能收到全部群消息。收不到消息时本方法根本不会被调用 ——
@@ -2254,13 +2431,14 @@ class ContestDailyPlugin(Star):
 
             umo = str(getattr(event, "unified_msg_origin", "") or "")
             hit = keyword_lib.match(text, rows, gate=self._keyword_word_gate())
+            from_rule = bool(hit)
             via = "规则"
             if not hit:
                 # 规则没命中 —— 开了语义兜底就问一次模型。
                 # 它自己会处理「没开 / 没填 key / 还在间隔内」这几种情况，并把原因记进
                 # `llmSkip`；这里不用再判一遍，免得两处口径打架。
                 hit = await self._keyword_llm_fallback(text, rows, umo)
-                via = "语义"
+                via = "语义兜底"
                 if not hit:
                     why = "没有命中任何一行"
                     if self._keyword_llm_enabled():
@@ -2282,13 +2460,25 @@ class ContestDailyPlugin(Star):
                     f"[contest_daily] 关键词「{kws}」在冷却中（{int(cd - (now - last))}s 后才会再回）：{umo}"
                 )
                 return
+
+            # 规则命中 → 先让模型确认一次（1.9.6）。放在冷却判断**之后**：冷却期内的
+            # 消息本来就不回，没必要为它白烧一次 token。
+            if from_rule:
+                keep = await self._keyword_llm_review(text, row, index, umo)
+                if keep is False:
+                    # 模型明确说「这句问的不是这件事」—— 这一句不回。
+                    # 冷却**不记**：这次根本不算命中，紧接着说对的那句该照常回。
+                    return
+                if keep is True:
+                    via = "规则+复核"
+
             self._kw_last_hit[key] = now
             if len(self._kw_last_hit) > 2000:  # 冷却表别无限涨：只留最近一小时有用的
                 cutoff = now - max(3600, cd * 10)
                 self._kw_last_hit = {k: v for k, v in self._kw_last_hit.items() if v >= cutoff}
 
             st["hit"] += 1
-            st["lastHit"] = kws if via == "规则" else f"{kws}（语义兜底）"
+            st["lastHit"] = kws if via == "规则" else f"{kws}（{via}）"
             st["lastSkip"] = ""
             tag = f"{umo}|{kws}"
             if tag in self._kw_seen:
@@ -3478,6 +3668,15 @@ class ContestDailyPlugin(Star):
                     on = str(raw).strip().lower() in ("1", "true", "on", "yes", "开", "开启")
                 pairs["keyword_llm_enabled"] = on
 
+            # 命中复核（1.9.6）：规则命中后也让模型看一眼，能拦掉「字面撞词」的错回
+            if "review" in params:
+                raw = params.get("review")
+                if isinstance(raw, bool):
+                    rv = raw
+                else:
+                    rv = str(raw).strip().lower() in ("1", "true", "on", "yes", "开", "开启")
+                pairs["keyword_llm_review"] = rv
+
             if "baseUrl" in params:
                 raw = str(params.get("baseUrl") or "").strip()
                 # 只允许 http(s)：这是个「让服务器去请求某个地址」的入口，
@@ -3554,6 +3753,10 @@ class ContestDailyPlugin(Star):
                     f"语义兜底已就绪：{state.get('providerName')} / {state.get('model')}"
                     f" @ {state.get('baseUrl')}"
                 )
+                if state.get("review"):
+                    msg += "；规则命中后也复核（模型认为说的是别的事就拦下）"
+                else:
+                    msg += "；规则命中直接回，不再复核"
             return _jresp({"ok": True, "message": msg, "keywords": panel, "llm": state})
 
         if action in ("llm_models", "拉取模型", "模型列表", "models"):
@@ -3614,9 +3817,10 @@ class ContestDailyPlugin(Star):
                         "llm": self._keyword_llm_state(),
                     }
                 )
-            # 本地规则会不会先命中？会的话群里根本轮不到模型。这一点必须在
-            # 结果里明说：否则用户拿一句「含着关键词原字」的话来测，看到的永远
-            # 是「命中」，会误以为语义层在起作用，其实只是子串撞上了。
+            # 本地规则会不会先命中？这会**改变群里实际走的路径**（1.9.6）：
+            # 命中时群里走的是「单行复核」，没命中才走「全表挑行」。测试必须跟着走同一条，
+            # 否则用户在这里看到「不相关」，群里却照样回了 —— 两边对不上，就是这个功能
+            # 最容易被误解的地方。
             local = None
             try:
                 hit = keyword_lib.match(text, rows, gate=self._keyword_word_gate())
@@ -3624,6 +3828,7 @@ class ContestDailyPlugin(Star):
                     local = {
                         "index": int(hit[0]),
                         "keywords": str((hit[1] or {}).get("keywords") or ""),
+                        "reply": str((hit[1] or {}).get("reply") or ""),
                     }
             except Exception:  # noqa: BLE001 测试动作不能因为这一步挂掉
                 local = None
@@ -3639,6 +3844,85 @@ class ContestDailyPlugin(Star):
             tmp_key = params.get("apiKey")
             if isinstance(tmp_key, str) and tmp_key.strip() and tmp_key.strip() != "__clear__":
                 cfg["apiKey"] = tmp_key.strip()
+
+            # ---- 规则命中：群里走的是「单行复核」，这里必须走同一条（1.9.6）----
+            if local is not None:
+                review_on = self._keyword_llm_review_enabled()
+                if "review" in params:
+                    raw = params.get("review")
+                    review_on = raw if isinstance(raw, bool) else str(raw).strip().lower() in (
+                        "1", "true", "on", "yes", "开", "开启"
+                    )
+                n = local["index"] + 1
+                head = f"本地规则命中第 {n} 行【{local['keywords']}】"
+                base_out = {
+                    "ok": True,
+                    "llm": self._keyword_llm_state(),
+                    "result": {
+                        "index": local["index"],
+                        "keywords": local["keywords"],
+                        "reply": local["reply"],
+                        "answer": "",
+                        "reason": "",
+                        "error": False,
+                        "understanding": "",
+                        "local": local,
+                        "ms": 0,
+                        "review": None,
+                    },
+                }
+                if not review_on:
+                    base_out["message"] = (
+                        head + "；「命中后复核」关着 —— 群里直接回这一行，不调用模型"
+                    )
+                    return _jresp(base_out)
+                try:
+                    rres = await asyncio.to_thread(
+                        kwllm_lib.review, text, rows[local["index"]], cfg, explain=True
+                    )
+                except Exception as e:  # noqa: BLE001 review 本身不抛，双保险
+                    base_out["ok"] = False
+                    base_out["message"] = f"复核失败：{type(e).__name__}: {e}"
+                    return _jresp(base_out)
+                rres = dict(rres or {})
+                rres["index"] = local["index"]
+                rres["rows"] = 1
+                self._kw_log(text, "test_review", rres)
+                keep = rres.get("keep")
+                ms = int(rres.get("ms") or 0)
+                base_out["result"].update(
+                    {
+                        "answer": rres.get("answer") or "",
+                        "reason": rres.get("reason") or "",
+                        "error": bool(rres.get("error")),
+                        "understanding": rres.get("understanding") or "",
+                        "ms": ms,
+                        "review": {
+                            "keep": keep,
+                            "reason": rres.get("reason") or "",
+                            "error": bool(rres.get("error")),
+                            "answer": rres.get("answer") or "",
+                            "ms": ms,
+                        },
+                    }
+                )
+                if rres.get("error"):
+                    # 复核没跑通 ≠ 拦下。文案必须分开，否则用户以为模型否决了它。
+                    base_out["ok"] = False
+                    base_out["message"] = (
+                        f"{head} → 复核没跑通（{ms} ms）：{rres.get('reason') or '未知原因'}"
+                        "（群里会按规则回，不受影响）"
+                    )
+                elif keep is True:
+                    base_out["message"] = f"{head} → 模型复核：通过（{ms} ms）—— 群里会回这一行"
+                elif keep is False:
+                    base_out["message"] = f"{head} → 模型复核：拦下（{ms} ms）—— 这句群里不回"
+                else:
+                    base_out["message"] = (
+                        f"{head} → 复核没给出 1/0（{rres.get('reason') or '输出不认识'}）"
+                        "—— 群里按规则回"
+                    )
+                return _jresp(base_out)
 
             try:
                 # explain=True 只在这里用：多花二十来个 token 换一句「模型认为这句
@@ -4518,25 +4802,28 @@ class ContestDailyPlugin(Star):
             return f"开启（内置词表 {st.get('words', 0):,} 词）"
 
         def _llm_brief() -> str:
-            """语义兜底的一行摘要（给关键词表头用，别太长）。"""
+            """语义层的一行摘要（给关键词表头用，别太长）。"""
             s = self._keyword_llm_state()
             if not s.get("enabled"):
                 return "关闭"
             if not s.get("ready"):
                 return "已开，缺 API Key"
-            return f"已开（{s.get('model')}）"
+            return f"已开（{s.get('model')}）" + (
+                "，命中后复核" if s.get("review") else "，不复核"
+            )
 
         def _llm() -> str:
-            """语义兜底的完整状态（给诊断用：地址、模型、密钥掩码、超时）。"""
+            """语义层的完整状态（给诊断用：地址、模型、密钥掩码、超时、复核）。"""
             s = self._keyword_llm_state()
             if not s.get("enabled"):
                 return "关闭（不调用任何模型）"
             if not s.get("ready"):
                 return "已开启，但还没填 API Key —— 不会调用"
             key_part = f"密钥 {s.get('keyMask')}" if s.get("needsKey") else "无需密钥"
+            mode = "规则命中后复核" if s.get("review") else "只做兜底，规则命中直接回"
             return (
                 f"{s.get('providerName')} / {s.get('model')} @ {s.get('baseUrl')}"
-                f"（{key_part}，超时 {s.get('timeout')}s）"
+                f"（{key_part}，超时 {s.get('timeout')}s，{mode}）"
             )
 
         def _brief(text: str, n: int = 40) -> str:
@@ -4604,21 +4891,34 @@ class ContestDailyPlugin(Star):
             recs = kwlog_lib.tail(self._kw_log_path, 10)
             if not recs:
                 yield event.plain_result(
-                    "📄 近 7 天还没有调用记录（只有规则没命中、又开着语义兜底时才会记）"
+                    "📄 近 7 天还没有调用记录（只有开着语义兜底、真的调了模型时才会记："
+                    "规则没命中走兜底，规则命中走复核）"
                 )
                 return
-            lines = ["📄 最近 10 次语义兜底调用（记录保留 7 天）"]
+            lines = ["📄 最近 10 次模型调用（记录保留 7 天）"]
             for r in recs:
                 idx = r.get("index")
+                src = str(r.get("src") or "")
+                is_review = src in ("review", "test_review")
+                tag = "面板复核" if src == "test_review" else ("复核" if is_review else "兜底")
                 if r.get("error"):
                     outcome = "失败：" + (r.get("reason") or "未知原因")
+                elif is_review:
+                    keep = r.get("keep")
+                    where = f"第 {int(idx) + 1} 行" if idx is not None else ""
+                    if keep is True:
+                        outcome = f"通过{where}"
+                    elif keep is False:
+                        outcome = f"**拦下**{where}"
+                    else:
+                        outcome = "没给出 1/0"
                 elif idx is None:
                     outcome = "未命中"
                 else:
                     outcome = f"命中第 {int(idx) + 1} 行"
                 text = " ".join(str(r.get("text") or "").split())[:24]
                 lines.append(
-                    f"· {kwlog_lib.fmt_ts(r.get('ts'))}　{outcome}"
+                    f"· {kwlog_lib.fmt_ts(r.get('ts'))}　[{tag}] {outcome}"
                     f"（{int(r.get('ms') or 0)} ms）　{text}"
                 )
             yield event.plain_result("\n".join(lines))
@@ -4643,10 +4943,13 @@ class ContestDailyPlugin(Star):
                 f"· 本进程收到：{st.get('seen', 0)} 条消息（群 {st.get('group', 0)}）"
                 f"，命中并回复 {st.get('hit', 0)} 次",
             ]
-            # 语义兜底的调用情况：只在开过时才显示，否则是三条没意义的 0
+            # 语义层的调用情况：只在开过时才显示，否则是一串没意义的 0
             if st.get("llmCalls") or self._keyword_llm_enabled():
                 lines.append(
-                    f"· 语义兜底调用：{st.get('llmCalls', 0)} 次，命中 {st.get('llmHits', 0)} 次"
+                    f"· 模型调用：{st.get('llmCalls', 0)} 次"
+                    f"（兜底命中 {st.get('llmHits', 0)}"
+                    f" / 复核通过 {st.get('llmReview', 0)}"
+                    f" / 复核拦下 {st.get('llmVeto', 0)}）"
                     + (f"；最近一次：{st['llmLast']}" if st.get("llmLast") else "")
                 )
                 lines.append(
@@ -4656,7 +4959,10 @@ class ContestDailyPlugin(Star):
                 _lg = self._kw_log_summary()
                 lines.append(
                     f"· 近 {_lg['days']} 天记录：{_lg['total']} 次"
-                    f"（命中 {_lg['hit']} / 未命中 {_lg['miss']} / 失败 {_lg['error']}）"
+                    f"（兜底命中 {_lg['hit']} / 未命中 {_lg['miss']}"
+                    f" / 复核通过 {_lg.get('review', 0)} / 拦下 {_lg.get('veto', 0)}"
+                    + (f" / 面板测试 {_lg['tested']}" if _lg.get("tested") else "")
+                    + f" / 失败 {_lg['error']}）"
                     + (f"，最近 {kwlog_lib.fmt_ts(_lg['lastTs'])}" if _lg["lastTs"] else "")
                 )
             probs = info.get("problems") or []

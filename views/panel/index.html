@@ -592,10 +592,13 @@
       </div>
 
       <div class="npreview">
-        <div class="label">语义兜底（大模型）—— 只在本地规则一个都没命中时调用</div>
+        <div class="label">语义层（大模型）—— 兜底：规则没命中时选行；复核：规则命中后确认</div>
         <div class="hint" id="kw-llm-hint" style="margin:6px 0 8px"></div>
         <div class="toolbar">
           <label class="switch"><input type="checkbox" id="kw-llm" /> 开启语义兜底</label>
+          <label class="switch" title="规则命中后也问一次模型：模型认为这句话说的不是这件事，就不回">
+            <input type="checkbox" id="kw-llm-review" /> 规则命中后复核
+          </label>
           <select id="kw-llm-provider" style="flex:0 1 200px" title="选一家，地址和模型自动填好"></select>
           <a id="kw-llm-keylink" class="hint" style="margin:0" target="_blank" rel="noopener"></a>
         </div>

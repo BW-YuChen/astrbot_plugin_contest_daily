@@ -94,6 +94,7 @@ const els = {
   kwTestOut: $("kw-test-out"),
   // 语义兜底（1.9.3）
   kwLlm: $("kw-llm"),
+  kwLlmReview: $("kw-llm-review"),
   kwLlmHint: $("kw-llm-hint"),
   kwLlmProvider: $("kw-llm-provider"),
   kwLlmKeyLink: $("kw-llm-keylink"),
@@ -1118,6 +1119,9 @@ function renderLlmHint() {
   const kw = state.keywords || {};
   const llm = kw.llm || {};
   if (els.kwLlm) els.kwLlm.checked = !!llm.enabled;
+  // 「规则命中后复核」默认就是开的（服务端 1.9.6）；老数据没有这个字段时按开处理，
+  // 否则面板会显示成关，和实际行为对不上。
+  if (els.kwLlmReview) els.kwLlmReview.checked = llm.review !== false;
   if (!state.llmDirty) {
     renderLlmProviders(llm.provider);
     setField(els.kwLlmBase, llm.baseUrl || "");
@@ -1151,7 +1155,11 @@ function renderLlmHint() {
   } else {
     const key = llm.needsKey === false || localNow ? "本地无需密钥" : `密钥 ${llm.keyMask}`;
     const name = llm.providerName || llm.provider || "";
-    text = `已就绪：${name ? name + " / " : ""}${llm.model} @ ${llm.baseUrl}（${key}，超时 ${llm.timeout} 秒）。只在本地规则没命中时调用，判断时会带上每行回答的开头作为语境（群号/链接已抹掉）。`;
+    const mode = els.kwLlmReview && els.kwLlmReview.checked
+      ? "规则没命中时兜底选行，规则命中后再复核一次（模型认为说的不是这件事就不回）"
+      : "只在规则没命中时兜底选行；规则命中直接回，不复核";
+    text = `已就绪：${name ? name + " / " : ""}${llm.model} @ ${llm.baseUrl}`
+      + `（${key}，超时 ${llm.timeout} 秒）。${mode}。判断时带上回答开头作为语境（群号/链接已抹掉）。`;
   }
   els.kwLlmHint.textContent = text;
   els.kwLlmHint.classList.toggle("warn-text", !llm.enabled || (!llm.ready && !localNow));
@@ -1164,7 +1172,7 @@ function renderLlmLog() {
   const lg = (state.keywords && state.keywords.llmLog) || {};
   const total = Number(lg.total || 0);
   if (!total) {
-    els.kwLlmLog.textContent = "近 7 天还没有调用记录 —— 只有规则没命中、又开着语义兜底时才会记。";
+    els.kwLlmLog.textContent = "近 7 天还没有调用记录 —— 只有真调用了模型才会记（兜底或复核）。";
     return;
   }
   const p2 = (x) => String(x).padStart(2, "0");
@@ -1173,8 +1181,16 @@ function renderLlmLog() {
     const d = new Date(Number(lg.lastTs) * 1000);
     last = `，最近 ${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
   }
+  // 兜底与复核是两件事，别并成一个「命中率」：兜底命中 = 模型帮你找对了行；
+  // 拦截 = 模型把规则的回绝了。混着算会让人看不懂这些数字。
+  const parts = [`兜底命中 ${lg.hit || 0}`, `未命中 ${lg.miss || 0}`];
+  if (lg.review || lg.veto) {
+    parts.push(`复核通过 ${lg.review || 0}`, `拦下 ${lg.veto || 0}`);
+  }
+  if (lg.tested) parts.push(`面板测试 ${lg.tested}`);
+  parts.push(`失败 ${lg.error || 0}`);
   els.kwLlmLog.textContent =
-    `近 ${lg.days || 7} 天调用 ${total} 次（命中 ${lg.hit || 0} / 未命中 ${lg.miss || 0} / 失败 ${lg.error || 0}）`
+    `近 ${lg.days || 7} 天调用 ${total} 次（${parts.join(" / ")}）`
     + last + "。记录保留 7 天，明细：/关键词 记录";
 }
 
@@ -1199,7 +1215,11 @@ async function doKeywordLlmSave() {
     btn.textContent = "保存中…";
   }
   clearBannerIn(els.kwBanner);
-  const body = Object.assign({ action: "llm_save", enabled: !!(els.kwLlm && els.kwLlm.checked) }, llmFormBody());
+  const body = Object.assign({
+    action: "llm_save",
+    enabled: !!(els.kwLlm && els.kwLlm.checked),
+    review: !!(els.kwLlmReview && els.kwLlmReview.checked),
+  }, llmFormBody());
   try {
     const data = unwrap(await bridge.apiPost("keyword", body));
     if (data && data.keywords) {
@@ -1265,7 +1285,11 @@ async function doKeywordLlmTest() {
     btn.textContent = "请求中…";
   }
   if (els.kwLlmOut) els.kwLlmOut.textContent = "正在请求模型…";
-  const body = Object.assign({ action: "llm_test", text }, llmFormBody());
+  const body = Object.assign({
+    action: "llm_test",
+    text,
+    review: !!(els.kwLlmReview && els.kwLlmReview.checked),
+  }, llmFormBody());
   try {
     const data = unwrap(await bridge.apiPost("keyword", body));
     const res = (data && data.result) || {};
@@ -1275,14 +1299,17 @@ async function doKeywordLlmTest() {
       out += `\n模型的理解：${res.understanding}`;
     }
     const local = res.local || null;
-    if (local) {
-      // 这句本身就被本地规则命中过 —— 群里不会调用模型。不说清楚的话，
-      // 用户会拿「含着关键词原字」的句子测出「命中」，误以为模型在理解语义。
-      out += `\n本地规则也命中第 ${local.index + 1} 行【${local.keywords}】 ——`
-        + " 这句话在群里由规则直接回，不会走到模型。";
+    const rev = res.review || null;
+    if (local && !rev) {
+      out += "\n（「规则命中后复核」关着 —— 群里直接回这一行，不调用模型。）";
+    } else if (local && rev && rev.keep === false) {
+      out += "\n（模型否决了这次命中 —— 群里这一句不回，这就是复核在起作用。）";
+    } else if (local && rev && rev.keep === true) {
+      out += "\n（模型确认通过 —— 群里会回这一行。）";
+    } else if (!local) {
+      out += "\n（规则一个都没命中，所以这次测的是「兜底选行」—— 群里也会走到这一步。）";
     }
     if (res.reply) out += `\n\n命中的回答：\n${res.reply}`;
-    out += "\n\n（这是语义判定的结果。群里仍然规则优先 —— 只有规则没命中才会用到它。）";
     if (els.kwLlmOut) els.kwLlmOut.textContent = out.trim();
     if (!data || data.ok === false) {
       bannerIn(els.kwBanner, "err", (data && data.message) || "测试失败");
@@ -1877,8 +1904,9 @@ function selectAll(pred) {
   if (els.btnKwTest) els.btnKwTest.addEventListener("click", doKeywordTest);
   if (els.kwEnabled) els.kwEnabled.addEventListener("change", doKeywordToggle);
   if (els.kwGate) els.kwGate.addEventListener("change", doKeywordGate);
-  // 语义兜底（1.9.3）：开关直接落盘（与其他两个开关一致），字段改动用「保存」
+  // 语义层（1.9.3 / 1.9.6）：两个开关都直接落盘（与其他开关一致），字段改动用「保存」
   if (els.kwLlm) els.kwLlm.addEventListener("change", doKeywordLlmSave);
+  if (els.kwLlmReview) els.kwLlmReview.addEventListener("change", doKeywordLlmSave);
   if (els.kwLlmProvider) {
     els.kwLlmProvider.addEventListener("change", () => applyLlmProvider(els.kwLlmProvider.value));
   }
