@@ -385,3 +385,34 @@ def panel_rows(raw) -> list[dict]:
         row["duplicated"] = m["duplicated"]
     return out
 
+
+def inspect(raw) -> dict:
+    """诊断用：这份表到底有几行能用、每行为什么不能用（1.9.1）。
+
+    `parse()` 会**静默丢掉**坏行 —— 运行路径上这是对的（不能因为一行没写完就崩），
+    但用户排查时就变成了「我明明填了，怎么不回」。所以启动日志和 `/关键词 诊断`
+    都要能把「第几行少了什么」说出来。
+    """
+    usable: list[dict] = []
+    problems: list[tuple[int, str]] = []
+    for i, item in enumerate(_iter_items(raw), 1):
+        kws, reply, mode = _row_of(item)
+        if not kws and not reply:
+            problems.append((i, "整行空白"))
+            continue
+        if not kws:
+            problems.append((i, "只写了回答、没填关键词"))
+            continue
+        if not reply:
+            problems.append((i, "只填了关键词、没写回答"))
+            continue
+        usable.append({"keywords": ",".join(kws), "reply": reply, "mode": mode})
+    dup = duplicates(usable)
+    return {
+        "total": len(usable) + len(problems),
+        "usable": usable,
+        "problems": problems,
+        # 有重复也照常生效（取靠前那行），但要说出来，否则用户以为两行都在工作
+        "duplicated": {k: v for k, v in dup.items()},
+    }
+

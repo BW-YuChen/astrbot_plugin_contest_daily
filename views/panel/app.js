@@ -80,6 +80,7 @@ const els = {
   keywords: $("keywords"),
   kwHint: $("keyword-hint"),
   kwBanner: $("kw-banner"),
+  kwStatus: $("kw-status"),
   kwPlatformHint: $("kw-platform-hint"),
   kwDirty: $("kw-dirty"),
   kwEnabled: $("kw-enabled"),
@@ -105,7 +106,7 @@ const state = {
   notices: { items: [], today: "", divider: "---", preview: "", maxLen: 300, maxItems: 20 },
   noticeDraft: [],
   keywords: {
-    enabled: false, cooldown: 30, items: [],
+    enabled: false, paused: false, cooldown: 30, items: [], problems: [],
     maxRows: 50, maxKeywords: 10, maxKeywordLen: 30, maxReplyLen: 500, platformHint: "",
   },
   kwDraft: [],
@@ -939,10 +940,37 @@ function renderKeywords() {
 }
 
 /** 服务端返回的整份关键词数据接管；`onlyHeader` = 有未保存修改时只同步开关与提示 */
+/**
+ * 「为什么没回」的面板提示（1.9.1）。
+ *
+ * 用户 2026-12-01 的现场：表填好了、群里也说话了，就是一句都不回，而且看不出原因。
+ * 这两个状态必须在面板上直说，而不是让人去猜：
+ *   * 暂停中 —— 表里有多少行都不会生效；
+ *   * 有不完整的行 —— 缺回答的行运行时会静默跳过。
+ */
+function renderKwStatus() {
+  if (!els.kwStatus) return;
+  const kw = state.keywords || {};
+  const n = (kw.items || []).length;
+  const probs = kw.problems || [];
+  const msgs = [];
+  if (kw.paused && n) {
+    msgs.push(`⛔ 已暂停：下面 ${n} 行都不会生效。打开上面的开关即可恢复。`);
+  }
+  probs.slice(0, 3).forEach((p) => {
+    msgs.push(`⚠️ 第 ${p.row} 行${p.why} —— 这一行不会生效。`);
+  });
+  if (probs.length > 3) msgs.push(`⚠️ 另有 ${probs.length - 3} 行不完整。`);
+  els.kwStatus.textContent = msgs.join("\n");
+  els.kwStatus.classList.toggle("show", msgs.length > 0);
+}
+
 function applyKeywords(data, onlyHeader) {
   if (!data || typeof data !== "object") return;
   state.keywords = {
     enabled: !!data.enabled,
+    paused: !!data.paused,
+    problems: Array.isArray(data.problems) ? data.problems : [],
     cooldown: Number(data.cooldown || 0),
     items: (data.items || []).map((it) => ({
       keywords: String((it && it.keywords) || ""),
@@ -962,6 +990,7 @@ function applyKeywords(data, onlyHeader) {
     els.kwPlatformHint.textContent = state.keywords.platformHint || "";
     els.kwPlatformHint.classList.toggle("show", !!state.keywords.platformHint);
   }
+  renderKwStatus();
   if (onlyHeader) return;
   state.kwDraft = state.keywords.items.map((it) => ({
     keywords: it.keywords,

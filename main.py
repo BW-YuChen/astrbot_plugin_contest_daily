@@ -649,6 +649,20 @@ class ContestDailyPlugin(Star):
         # 关键词回复（1.9.0）：{「会话|关键词」: 上次回复时间戳}，按行冷却，防刷屏
         self._kw_last_hit: dict = {}
         self._kw_seen: set = set()   # 已经打过「命中并回复」日志的（umo|关键词），避免刷屏
+        # 关键词回复的运行期自检（1.9.1）：`/关键词 诊断` 靠它回答
+        # 「监听器到底有没有被调用过」—— 这是「配了不回」最关键的一个分叉点：
+        #   seen=0   -> 消息压根没到插件（平台权限 / 唤醒问题），不是关键词表的问题
+        #   seen>0   -> 消息到了，看 lastSkip / lastHit 就知道卡在哪一步
+        self._kw_stats: dict = {
+            "seen": 0,        # 进入监听器的消息数（含被跳过的）
+            "group": 0,       # 其中群消息数
+            "hit": 0,         # 命中并回复的次数
+            "lastText": "",   # 最近一条群消息原文
+            "lastSkip": "",   # 最近一次的跳过原因（空 = 没跳过）
+            "lastHit": "",    # 最近一次命中的关键词
+            "lastTs": 0,
+        }
+        self._kw_noted: set = set()  # 跳过原因只提示一次，别把日志刷爆
         # 手动推送测试（面板按钮 / /推送测试 指令）：全局互斥，防止连点把群刷爆
         self._test_push_lock = asyncio.Lock()
         self._last_push_result: dict | None = None  # 最近一次「推送一轮」的结果（面板展示用）
@@ -1053,16 +1067,21 @@ class ContestDailyPlugin(Star):
     #   * 表里一行 = 若干个关键词 + 一个回答（用户要求的「多个关键词对一个回答」），
     #     关键词跨行重复会被拒绝（同一个词挂两个回答，机器永远不知道回哪句）。
 
-    def _keyword_enabled(self) -> bool:
-        """总开关。配置 `keyword_reply_enabled`，默认 **关**。
+    def _keyword_paused(self) -> bool:
+        """是否**暂停**关键词回复。配置 `keyword_reply_paused`，默认 False（= 正常回复）。
 
-        默认关是有意的：本功能要跑起来得先让机器人收到**群里的普通消息**
-        （QQ 官方机器人默认只收 @ 消息），没配好权限就开着只会让人以为它坏了。
+        为什么用「暂停」而不是「启用」（1.9.1 改）：1.9.0 是个 `enabled` 开关、默认 False，
+        结果用户把关键词表填得满满当当，却因为那个开关没开而**一句都不回**，日志也没有任何
+        提示 —— 典型的「配了不生效」。现在默认就是生效，只有显式暂停才闭嘴。
         """
         try:
-            return bool(self._cfg("keyword_reply_enabled", False))
+            return bool(self._cfg("keyword_reply_paused", False))
         except Exception:  # noqa: BLE001
             return False
+
+    def _keyword_enabled(self) -> bool:
+        """当前是否真的会回复（= 没被暂停）。保留这个名字，调用方不用改。"""
+        return not self._keyword_paused()
 
     def _keyword_cooldown(self) -> int:
         """同一会话同一个关键词的冷却秒数（0 = 不冷却）。夹在 0~3600，配错退回 30。"""
@@ -1122,23 +1141,29 @@ class ContestDailyPlugin(Star):
         return ""
 
     def _panel_keywords(self) -> dict:
-        """面板「关键词回复」区要的数据（1.9.0）。
+        """面板「关键词回复」区要的数据（1.9.0 / 1.9.1）。
 
         `items` 用 `panel_rows()` 而不是 `parse()`：手改配置留下的半行（缺回答）
         也要显示出来，否则用户会以为「我明明写了，怎么面板里没有」。
+
+        `problems` 是给人看的「第 N 行缺什么」，面板据此提示 —— 1.9.0 只把它们
+        静默丢掉，用户对着填好的表干等回复却什么都没有。
         """
         raw = self._cfg("keyword_replies", [])
         try:
             items = keyword_lib.panel_rows(raw)
+            info = keyword_lib.inspect(raw)
         except Exception:  # noqa: BLE001
-            items = []
+            items, info = [], {"problems": [], "usable": [], "total": 0}
         rows = self._keyword_rows()
         return {
             "enabled": self._keyword_enabled(),
+            "paused": self._keyword_paused(),
             "cooldown": self._keyword_cooldown(),
             "stopLlm": self._keyword_stop_llm(),
             "items": items,
             "rows": len(rows),
+            "problems": [{"row": i, "why": why} for i, why in info.get("problems") or []],
             "maxRows": keyword_lib.MAX_ROWS,
             "maxKeywords": keyword_lib.MAX_KEYWORDS,
             "maxKeywordLen": keyword_lib.MAX_KEYWORD_LEN,
@@ -1450,6 +1475,23 @@ class ContestDailyPlugin(Star):
         if key in self._qo_cache_warned:
             return False
         self._qo_cache_warned.add(key)
+        if level == "warning":
+            logger.warning(msg)
+        else:
+            logger.info(msg)
+        return True
+
+    def _kw_note(self, key: str, msg: str, level: str = "info") -> bool:
+        """关键词相关的「同一原因只提示一次」日志（1.9.1）。
+
+        为什么不用 debug：用户遇到的正是「配了不回、日志一片安静」。所以凡是会导致
+        **不回复**的状态（暂停 / 表空 / 半行），第一次发生时必须留一条看得见的记录；
+        之后同一个 key 只写 debug，避免群消息多时刷屏。
+        """
+        if key in self._kw_noted:
+            logger.debug(msg)
+            return False
+        self._kw_noted.add(key)
         if level == "warning":
             logger.warning(msg)
         else:
@@ -1835,13 +1877,18 @@ class ContestDailyPlugin(Star):
 
     # ---------------------------------------------------------------- 关键词回复（1.9.0）
 
-    @filter.event_message_type(filter.EventMessageType.ALL, priority=-90)
+    # ⚠️ priority 必须**大**：AstrBot 的 `star_handlers_registry` 用
+    # `sort(key=lambda h: -priority)` 排序，数值越大越先执行（1.9.1 修正）。
+    # 1.9.0 写成了 -90，等于「所有默认 0 的插件都跑完才轮到我们」——只要前面有
+    # 任何一个插件发过消息（`_has_send_oper`）或停了事件，这里就直接 return，
+    # 表现就是「群里说了关键词，一点反应都没有」。
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=1000)
     async def on_keyword_reply(self, event: AstrMessageEvent):
         """群里出现关键词就回一句预设内容（1.9.0，用户 2026-12-01 的需求）。
 
         ## 触发条件（宁可少回，也不乱回）
 
-        ① 总开关开着（`keyword_reply_enabled`），且表里至少有一行**可用**（有词有回答）；
+        ① 没被暂停（`keyword_reply_paused`，默认 false = 正常回复），且表里至少有一行**可用**（有词有回答）；
         ② **只认群消息** —— 用户要的是「群内出现关键词时回复」，私聊一律不参与；
         ③ 不是指令：带唤醒前缀（默认 `/`）的消息直接跳过，否则 `/日报` 可能顺手触发一堆词；
            已经被前面处理器发过言 / 停掉的也跳过；
@@ -1858,23 +1905,45 @@ class ContestDailyPlugin(Star):
         不报错、也不刷日志，所以面板里专门放了这句提醒。
         """
         try:
+            # 先记账：后面任何一个 return 都要能在 `/关键词 诊断` 里看到
+            st = self._kw_stats
+            st["seen"] += 1
+            st["lastTs"] = int(time.time())
+
             if not self._keyword_enabled():
+                st["lastSkip"] = "已暂停（keyword_reply_paused=true）"
+                self._kw_note(
+                    "paused",
+                    "[contest_daily] 关键词回复处于**暂停**状态（keyword_reply_paused=true），"
+                    "收到群消息也不会回。要恢复：面板 ⑦ 打开开关，或发 /关键词 开",
+                )
                 return
             rows = self._keyword_rows()
             if not rows:
+                st["lastSkip"] = "表里没有一行同时有「关键词 + 回答」"
+                self._kw_note(
+                    "empty",
+                    "[contest_daily] 关键词表里没有可用的一行（每行必须同时有关键词和回答），"
+                    "收到消息也不会回。发 /关键词 诊断 可看到具体哪一行缺什么",
+                )
                 return
             if event.is_stopped() or getattr(event, "_has_send_oper", False):
+                st["lastSkip"] = "事件已被前序处理器处理"
                 return
             try:
                 if not event.get_group_id():  # 私聊不参与（用户要的是群内关键词）
                     return
             except Exception:  # noqa: BLE001 取不到会话信息就当不匹配，绝不乱回
                 return
+            st["group"] += 1
             text = str(event.get_message_str() or "").strip()
+            st["lastText"] = text[:80]
             if not text:
+                st["lastSkip"] = "空文本"
                 return
             for prefix in self._wake_prefixes():
                 if prefix and text.startswith(prefix):
+                    st["lastSkip"] = "指令（带唤醒前缀），不参与关键词"
                     return  # 指令形态：交给指令处理，不参与关键词
             try:
                 if str(event.get_sender_id() or "") == str(event.get_self_id() or ""):
@@ -1884,6 +1953,11 @@ class ContestDailyPlugin(Star):
 
             hit = keyword_lib.match(text, rows)
             if not hit:
+                st["lastSkip"] = "没有命中任何一行"
+                logger.debug(
+                    f"[contest_daily] 关键词未命中：{text[:40]!r}（表 {len(rows)} 行，会话 "
+                    f"{getattr(event, 'unified_msg_origin', '')}）"
+                )
                 return
             index, row = hit
             kws = str(row.get("keywords") or "")
@@ -1893,6 +1967,7 @@ class ContestDailyPlugin(Star):
             key = f"{umo}|{keyword_lib.normalize(kws)}"
             last = float(self._kw_last_hit.get(key) or 0.0)
             if cd and now - last < cd:
+                st["lastSkip"] = f"命中「{kws}」但还在冷却（{int(cd - (now - last))}s）"
                 logger.debug(
                     f"[contest_daily] 关键词「{kws}」在冷却中（{int(cd - (now - last))}s 后才会再回）：{umo}"
                 )
@@ -1902,6 +1977,9 @@ class ContestDailyPlugin(Star):
                 cutoff = now - max(3600, cd * 10)
                 self._kw_last_hit = {k: v for k, v in self._kw_last_hit.items() if v >= cutoff}
 
+            st["hit"] += 1
+            st["lastHit"] = kws
+            st["lastSkip"] = ""
             tag = f"{umo}|{kws}"
             if tag in self._kw_seen:
                 logger.debug(f"[contest_daily] 关键词「{kws}」已回复（{umo}）")
@@ -1915,7 +1993,7 @@ class ContestDailyPlugin(Star):
             if self._keyword_stop_llm():
                 event.stop_event()
         except Exception as e:  # noqa: BLE001 自动回复再怎么样也不能把事件链路搞崩
-            logger.debug(f"[contest_daily] 关键词回复异常（忽略）: {type(e).__name__}: {e}")
+            logger.warning(f"[contest_daily] 关键词回复异常（已忽略）: {type(e).__name__}: {e}")
 
     # ---------------------------------------------------------------- 调度
 
@@ -2014,26 +2092,46 @@ class ContestDailyPlugin(Star):
             logger.debug(f"[contest_daily] 推送权限预检跳过: {type(e).__name__}: {e}")
 
     async def _warn_if_keyword_unavailable(self) -> None:
-        """启动预检：关键词回复开着，但当前平台可能收不到普通群消息（1.9.0）。
+        """启动自检：把关键词回复的**真实状态**写进日志（1.9.0，1.9.1 加强）。
 
-        最典型的失败是「配置全对、群里也确实说话了，就是不回」—— 因为 QQ 官方适配器
-        默认只把 **@机器人** 的消息交上来，普通聊天根本到不了插件，本监听器连被调用的
-        机会都没有，日志里一片安静，用户只能瞎猜。所以启动时先说清楚这一句。
+        1.9.0 只在「开着」时说话，于是最常见的两种失败（暂停中 / 行没写完）在日志里
+        一片安静，用户只能对着配置干等。现在无论开还是关都留一条，并且把「第几行缺什么」
+        直接写出来 —— 出问题时先看日志，不用猜。
         """
         try:
-            if not self._keyword_enabled():
+            raw = self._cfg("keyword_replies", [])
+            info = keyword_lib.inspect(raw)
+            usable = len(info.get("usable") or [])
+            total = int(info.get("total") or 0)
+            probs = info.get("problems") or []
+
+            if self._keyword_paused():
+                if total:
+                    logger.warning(
+                        f"[contest_daily] 关键词回复处于**暂停**状态（keyword_reply_paused=true），"
+                        f"表里 {total} 行都不会生效。要恢复：面板 ⑦ 打开开关，或发 /关键词 开"
+                    )
+                else:
+                    logger.info("[contest_daily] 关键词回复：已暂停（表为空）")
                 return
-            rows = self._keyword_rows()
-            if not rows:
-                logger.info(
-                    "[contest_daily] 关键词回复已开启，但表里还没有可用的一行"
-                    "（要同时有关键词和回答才算）"
+
+            if not usable:
+                logger.warning(
+                    "[contest_daily] 关键词回复已开启，但表里没有一行可用"
+                    f"（共 {total} 行，必须同时有关键词和回答）。发 /关键词 诊断 看具体缺什么"
                 )
-                return
-            logger.info(f"[contest_daily] 关键词回复已开启：{len(rows)} 行生效")
-            hint = await asyncio.to_thread(self._keyword_platform_hint)
-            if hint:
-                logger.warning(f"[contest_daily] {hint}")
+            else:
+                logger.info(
+                    f"[contest_daily] 关键词回复已开启：{usable}/{total} 行生效"
+                    + (f"，{len(probs)} 行不完整已跳过" if probs else "")
+                )
+            if probs:
+                detail = "；".join(f"第 {i} 行{why}" for i, why in probs[:5])
+                logger.warning(f"[contest_daily] 关键词表有行缺东西，已跳过：{detail}")
+            if usable:
+                hint = await asyncio.to_thread(self._keyword_platform_hint)
+                if hint:
+                    logger.warning(f"[contest_daily] {hint}")
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[contest_daily] 关键词预检跳过: {type(e).__name__}: {e}")
 
@@ -3005,17 +3103,18 @@ class ContestDailyPlugin(Star):
                 want = raw
             else:
                 want = str(raw).strip().lower() in ("1", "true", "on", "yes", "开", "开启")
-            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_enabled", want)
+            # 前端语义仍然是「enabled」（开 = 会回复），落盘时反写 `keyword_reply_paused`
+            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_paused", not want)
             panel = self._panel_keywords()
             if why:
                 return _jresp({"ok": False, "message": why, "keywords": panel})
             if not want:
-                msg = "已关闭关键词回复 —— 群里说话不会再触发任何回复"
+                msg = "已暂停关键词回复 —— 群里说话不会再触发回复"
             elif not self._keyword_rows():
-                msg = "已开启，但表里还没有可用的一行 —— 先「加一行」或发 /关键词 加 词=回答"
+                msg = "已恢复，但表里还没有可用的一行 —— 先「加一行」或发 /关键词 加 词=回答"
             else:
-                msg = f"已开启关键词回复，当前 {len(self._keyword_rows())} 行生效"
-            logger.info(f"[contest_daily] 面板{'开启' if want else '关闭'}关键词回复")
+                msg = f"已恢复关键词回复，当前 {len(self._keyword_rows())} 行生效"
+            logger.info(f"[contest_daily] 面板{'暂停' if not want else '恢复'}关键词回复")
             return _jresp({"ok": True, "message": msg, "keywords": panel})
 
         if action not in ("save", "保存", "set"):
@@ -3277,29 +3376,10 @@ class ContestDailyPlugin(Star):
 
     @staticmethod
     def _profile_usage(kind: str) -> str:
+        """用法只留「怎么用 + 一个例子」（用户 2026-12-01 明确要求砍掉后面的说明）。"""
         if kind == "cf":
-            return (
-                "🔍 用法：/cf <handle>\n"
-                "\n"
-                "例如：/cf tourist\n"
-                "\n"
-                "· handle 就是 Codeforces 个人主页地址末尾的用户名\n"
-                "· https://codeforces.com/profile/tourist → 填 tourist\n"
-                "· 只能含字母 / 数字 / 下划线 / 短横线 / 点；emoji、中文、空格等\n"
-                "  CF 自己会删掉再查（比如 游客123 会被当成 123），所以本插件直接拦下\n"
-                "· 查的是 Rating / 最高 Rating / 本周比赛战绩（渲染成卡片图）"
-            )
-        return (
-            "🔍 用法：/nk <用户ID>\n"
-            "\n"
-            "例如：/nk 886965097\n"
-            "\n"
-            "· 牛客 ID 是个人主页地址末尾的那串数字\n"
-            "· 打开 https://ac.nowcoder.com/acm/contest/rating-index ，\n"
-            "  点自己的头像进主页，地址栏 /profile/ 后面那串数字就是 ID\n"
-            "· 暂不支持按昵称搜索（牛客搜索接口需要登录）\n"
-            "· 查的是 Rating / 最高 Rating / 本周比赛战绩（渲染成卡片图）"
-        )
+            return "🔍 用法：/cf <handle>\n例如：/cf tourist"
+        return "🔍 用法：/nk <用户ID>\n例如：/nk 886965097"
 
     async def _profile_flow(self, event, kind: str, arg: str):
         """战绩查询的 async generator，成功时只 yield 最终的战绩卡片。
@@ -3855,7 +3935,7 @@ class ContestDailyPlugin(Star):
         ]
 
         def _state() -> str:
-            return "✅ 已开启" if self._keyword_enabled() else "⛔ 已关闭（/关键词 开 可打开）"
+            return "✅ 已开启" if self._keyword_enabled() else "⛔ 已暂停（/关键词 开 恢复）"
 
         def _brief(text: str, n: int = 40) -> str:
             one = " ".join(str(text or "").split())
@@ -3878,37 +3958,15 @@ class ContestDailyPlugin(Star):
                 f"；冷却 {self._keyword_cooldown()} 秒",
                 "加：/关键词 加 词1,词2 = 回答",
                 "改：/关键词 改 词 = 新回答　删：/关键词 删 词",
-                "更多：/关键词 帮助",
+                "诊断：/关键词 诊断",
             ]
             return "\n".join(lines)
 
         def _help() -> str:
+            # 用户 2026-12-01：「用法回复语言简单，只提怎么用 + 一个例子即可，后面的全删掉」
             return (
-                "🔑 关键词自动回复 · 用法\n"
-                "\n"
-                "· /关键词                      看整张表\n"
-                "· /关键词 加 牛客,nowcoder = 牛客比赛都在 ac.nowcoder.com 哦\n"
-                "    —— 逗号（,、；| 都行）隔开多个关键词，它们共用一个回答\n"
-                "· /关键词 加 与 新生赛,地点 = 在 101 教室 🏫\n"
-                "    —— 加「与」= 这几个词**都要出现**才回（问「新生赛什么时候」不会误答）\n"
-                "    —— 不加（或用「或」）= 任意一个出现就回，这是默认\n"
-                "    —— 回答里可以直接写 emoji，原样发出去\n"
-                "· /关键词 改 牛客 = 新的回答     改这一行的回答（关键词不动）\n"
-                "· /关键词 模式 新生赛 与|或    切换这一行的逻辑关系\n"
-                "· /关键词 删 牛客 牛客网        删掉含这些词的整行\n"
-                "· /关键词 查 now                按关键词查\n"
-                "· /关键词 试 今天牛客有比赛吗    预演：这句话会命中哪一行（不会真发）\n"
-                "· /关键词 开 / 关               总开关\n"
-                "· /关键词 清空 确认             清空整张表\n"
-                "\n"
-                "规则：\n"
-                "· 一个词只能挂一个回答（重复会被拒绝，并告诉你是哪两行重复）；\n"
-                "· 一条消息最多回一次，多行同时命中取**表格最靠前**的那行；\n"
-                "· 同一会话同一个词有冷却（默认 30 秒），群里刷屏不会每句都回；\n"
-                "· 带唤醒前缀的指令（如 /日报）不参与匹配；私聊不参与。\n"
-                "\n"
-                "⚠️ 前提：机器人要能收到群里的**普通消息**。QQ 官方机器人默认只收 @机器人 的消息，"
-                "需在开放平台申请「群聊消息」权限；协议端（NapCat/aiocqhttp）默认就收全部群消息。"
+                "🔑 用法：/关键词 加 [与] 词1,词2 = 回答\n"
+                "例如：/关键词 加 与 新生赛,地点 = 在 101 教室 🏫"
             )
 
         if not raw:
@@ -3921,7 +3979,7 @@ class ContestDailyPlugin(Star):
 
         # ---- 开关 ----
         if sub in ("开", "开启", "打开", "on", "enable", "启用"):
-            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_enabled", True)
+            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_paused", False)
             if why:
                 yield event.plain_result(f"❌ {why}")
                 return
@@ -3930,11 +3988,48 @@ class ContestDailyPlugin(Star):
             )
             return
         if sub in ("关", "关闭", "off", "disable", "停用"):
-            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_enabled", False)
+            why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_paused", True)
             if why:
                 yield event.plain_result(f"❌ {why}")
                 return
-            yield event.plain_result("⛔ 已关闭关键词回复 —— 群里说话不会再触发任何回复")
+            yield event.plain_result("⛔ 已暂停关键词回复 —— 群里说话不会再触发任何回复")
+            return
+
+        # ---- 诊断（1.9.1）----
+        # 「配了不回」最难的是分不清「消息没到插件」还是「到了但没命中」。
+        # 这里把本进程的计数和最近一次跳过原因直接摊开，一句话就能定位。
+        if sub in ("诊断", "diag", "debug", "状态"):
+            info = keyword_lib.inspect(self._cfg("keyword_replies", []))
+            st = dict(self._kw_stats)
+            unusable = len(info.get("problems") or [])
+            lines = [
+                "🩺 关键词回复 · 诊断",
+                "",
+                f"· 状态：{_state()}",
+                f"· 表：共 {info.get('total', 0)} 行，可用 {len(info.get('usable') or [])} 行"
+                + (f"，另有 {unusable} 行不完整" if unusable else ""),
+                f"· 冷却：{self._keyword_cooldown()} 秒",
+                f"· 本进程收到：{st.get('seen', 0)} 条消息（群 {st.get('group', 0)}）"
+                f"，命中并回复 {st.get('hit', 0)} 次",
+            ]
+            probs = info.get("problems") or []
+            if probs:
+                lines.append("· 不完整的行：")
+                for i, why in probs[:5]:
+                    lines.append(f"    第 {i} 行 —— {why}")
+                if len(probs) > 5:
+                    lines.append(f"    …… 另有 {len(probs) - 5} 行")
+            if st.get("lastText"):
+                lines.append(f"· 最近一条群消息：{st['lastText']}")
+            if st.get("lastSkip"):
+                lines.append(f"· 最近一次没回：{st['lastSkip']}")
+            if st.get("lastHit"):
+                lines.append(f"· 最近一次命中：{st['lastHit']}")
+            lines.append("")
+            lines.append("怎么读：")
+            lines.append("· 收到 0 条 → 群消息没到插件，先查平台「群聊消息」权限")
+            lines.append("· 收到 >0 但回复 0 次 → 看「最近一次没回」")
+            yield event.plain_result("\n".join(lines))
             return
 
         # ---- 帮助 ----
@@ -3964,9 +4059,8 @@ class ContestDailyPlugin(Star):
             mode, body = keyword_lib.take_mode_prefix(rest)
             if "=" not in body and "＝" not in body:
                 yield event.plain_result(
-                    "❌ 格式：/关键词 加 [与] 词1,词2 = 回答内容\n"
-                    "例：/关键词 加 牛客,nowcoder = 牛客比赛都在 ac.nowcoder.com 哦\n"
-                    "    /关键词 加 与 新生赛,地点 = 在 101 教室 🏫（两个词都出现才回）"
+                    "❌ 用法：/关键词 加 [与] 词1,词2 = 回答\n"
+                    "例如：/关键词 加 与 新生赛,地点 = 在 101 教室 🏫"
                 )
                 return
             parts = re.split(r"[=＝]", body, maxsplit=1)
@@ -4282,17 +4376,11 @@ class ContestDailyPlugin(Star):
                 f"· CF 用户档案：{stats.get('profile', 0)} 条\n"
                 f"· CF 单场成绩：{stats.get('contest', 0)} 条\n"
                 f"· 牛客档案：{stats.get('nk', 0)} 条\n"
-                f"· CF 题库映射：{stats.get('problemset', 0)} 条（全局共享，24 小时）\n"
-                f"（合计 {stats.get('total', 0)} 条，其中已过期 {stats.get('expired', 0)} 条）\n"
+                f"· CF 题库映射：{stats.get('problemset', 0)} 条\n"
+                f"（合计 {stats.get('total', 0)} 条，已过期 {stats.get('expired', 0)} 条）\n"
                 "\n"
-                "用法：\n"
-                "  /清缓存 cf     清 CF（档案 + 单场成绩）\n"
-                "  /清缓存 nk     清牛客（档案）\n"
-                "  /清缓存 全部   两个都清\n"
-                "  /清缓存 题库   只清 CF 题库映射\n"
-                "\n"
-                "🗓 赛程缓存（比赛数据）不受影响；订阅、提醒、已推送记录也都不动。\n"
-                "清掉之后下一次 /cf、/nk 会重新联网取数，接口恢复正常时可立刻看到最新结果。"
+                "用法：/清缓存 cf|nk|全部|题库　例如：/清缓存 cf\n"
+                "（只清战绩缓存，赛程 / 订阅 / 提醒都不动）"
             )
 
         if not arg:

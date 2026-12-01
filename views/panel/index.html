@@ -562,17 +562,11 @@
     <div class="panel">
       <h2>⑦ 关键词回复 <span class="label" id="keyword-hint"></span></h2>
       <div class="hint">
-        群里出现关键词就自动回一句预设内容。<b>一行 = 若干个关键词 + 一个回答</b>
-        （多个关键词共用一个回答）；<b>同一个关键词不能出现在两行</b>，保存时会直接拒绝并指出是哪两行重复。<br />
-        每行开头选<b>逻辑关系</b>：<b>或</b>（默认）= 任一个词出现就回，例如「学分 或 绩点」；
-        <b>与</b> = 所有词<b>都</b>出现才回，例如「新生赛 <b>与</b> 地点 → 在 101 教室」，
-        这样问「新生赛什么时候」不会被误答。回答里可以直接写 emoji 😀🎉，原样发出去。<br />
-        一条消息最多回一次，多行同时命中时取<b>表格最靠前</b>的那行。<br />
-        ⚠️ <b>前提</b>：机器人要能收到群里的<b>普通消息</b>。QQ 官方机器人默认只把「@机器人」的消息
-        交给适配器，需在开放平台申请「群聊消息」权限；协议端（NapCat / aiocqhttp）默认收全部群消息。
-        收不到消息时本功能不会报错，只是永远不触发。<br />
-        也可以直接在群里发：<code>/关键词 加 牛客,nowcoder = 回答</code>（需管理员权限），
-        两边改的是<b>同一份</b> <code>keyword_replies</code> 配置。
+        一行 = 若干<b>关键词</b> + 一个回答（它们共用一个回答）；同一个关键词不能出现在两行。<br />
+        逻辑关系：<b>或</b>（默认）= 任一个出现就回；<b>与</b> = 所有词<b>都</b>出现才回
+        （如「新生赛 <b>与</b> 地点 → 在 101 教室」）。回答支持 emoji 😀🎉，原样发出。<br />
+        ⚠️ 前提：机器人要能收到群里的<b>普通消息</b>（QQ 官方需在开放平台申请「群聊消息」权限）。<br />
+        群里也能改：<code>/关键词 加 词 = 回答</code>；不清楚为什么不回就发 <code>/关键词 诊断</code>。
       </div>
       <div class="toolbar">
         <label class="switch"><input type="checkbox" id="kw-enabled" /> 开启关键词回复</label>
@@ -581,6 +575,7 @@
         <button class="mini primary" id="btn-kw-save">保存</button>
         <span class="label" id="kw-dirty"></span>
       </div>
+      <div class="banner warn" id="kw-status"></div>
       <div class="banner warn" id="kw-platform-hint"></div>
       <div id="keywords" class="notice-list empty">正在读取…</div>
       <div class="banner" id="kw-banner"></div>
