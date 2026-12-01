@@ -268,6 +268,36 @@
     "default": true,
     "hint": "默认开。开启后短关键词不会被更长的词吞掉，只有真正作为独立的词出现才回复。关掉退回纯子串匹配（任何位置出现就回）。"
   },
+  "keyword_llm_enabled": {
+    "description": "语义兜底：规则没命中时交给大模型判断",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关。开启后，只有本地规则（关键词 + 分词门槛）**一个都没命中**时才调用一次大模型，判断这句话是不是在说表里某一行（同义词、简称、别名、口语说法都算）。规则命中不调模型，不产生费用与延迟。需要下面三项配好才生效。"
+  },
+  "keyword_llm_base_url": {
+    "description": "语义兜底：接口地址（OpenAI 兼容）",
+    "type": "string",
+    "default": "https://api.openai.com/v1",
+    "hint": "填到 /v1 为止即可（粘贴完整的 /chat/completions 也会自动去掉）。DeepSeek：https://api.deepseek.com/v1；通义：https://dashscope.aliyuncs.com/compatible-mode/v1；Kimi：https://api.moonshot.cn/v1；智谱：https://open.bigmodel.cn/api/paas/v4；本地 Ollama：http://127.0.0.1:11434/v1。只接受 http/https。"
+  },
+  "keyword_llm_api_key": {
+    "description": "语义兜底：API Key",
+    "type": "string",
+    "default": "",
+    "hint": "对应接口的密钥（如 sk-...）。留空 = 不调用模型。⚠️ 以明文存在 AstrBot 插件配置里，面板只显示掩码；建议用单独签发的、有额度上限的 key，不要复用主账号的。"
+  },
+  "keyword_llm_model": {
+    "description": "语义兜底：模型名",
+    "type": "string",
+    "default": "gpt-4o-mini",
+    "hint": "要和上面接口匹配，例如 deepseek-chat、qwen-plus、moonshot-v1-8k、glm-4-flash、qwen2.5:7b（本地）。只要回一个行号，小模型足够。"
+  },
+  "keyword_llm_timeout": {
+    "description": "语义兜底：超时（秒）",
+    "type": "int",
+    "default": 8,
+    "hint": "默认 8 秒，范围 3~60。超时就当没命中，不影响关键词回复本身。本机跑模型可以调大一点。"
+  },
   "keyword_reply_cooldown": {
     "description": "同一会话同一个关键词的冷却（秒）",
     "type": "int",

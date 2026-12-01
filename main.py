@@ -228,6 +228,7 @@ except Exception:  # noqa: BLE001  老版本 AstrBot / 桩测试环境没有这�
         """兜底占位：老版本 AstrBot 没有 GreedyStr，退化成普通字符串参数。"""
 
 from .core import keywords as keyword_lib
+from .core import kwllm as kwllm_lib
 from .core import notices as notices_lib
 from .core import render
 from .core import quotes as quote_lib
@@ -661,8 +662,16 @@ class ContestDailyPlugin(Star):
             "lastSkip": "",   # 最近一次的跳过原因（空 = 没跳过）
             "lastHit": "",    # 最近一次命中的关键词
             "lastTs": 0,
+            # 语义兜底（1.9.3）：规则没命中时问模型的次数 / 命中次数 / 最近一次结果
+            "llmCalls": 0,
+            "llmHits": 0,
+            "llmLast": "",
+            "llmSkip": "",
         }
         self._kw_noted: set = set()  # 跳过原因只提示一次，别把日志刷爆
+        # 语义兜底的「同一会话最小间隔」：{umo: 上次调用时间戳}
+        # 不做这个限制，一个人在群里连发十句就会打十次接口 —— 既烧钱又拖慢。
+        self._kw_llm_last: dict = {}
         # 手动推送测试（面板按钮 / /推送测试 指令）：全局互斥，防止连点把群刷爆
         self._test_push_lock = asyncio.Lock()
         self._last_push_result: dict | None = None  # 最近一次「推送一轮」的结果（面板展示用）
@@ -1117,10 +1126,149 @@ class ContestDailyPlugin(Star):
             logger.debug(f"[contest_daily] 读关键词表失败（按空表处理）: {type(e).__name__}: {e}")
             return []
 
+    # ---------------------------------------------------------------- 语义兜底（1.9.3）
+    #
+    # 规则匹配只认字面，表里写「省赛」就撞不上「省级比赛」。这一层在**规则没命中之后**
+    # 才问一次大模型，让它判断这句话是不是在说表里某一行。
+    #
+    # 为什么是「兜底」而不是「主路径」：
+    #   * 规则命中是 0 毫秒、0 成本的，没理由为了少数语义说法让**每条**消息都等一次网络；
+    #   * 模型会抽风、会超时、会被额度卡住 —— 只有把它放在兜底位置，
+    #     它挂了也只是「少一个加分项」，不会让整个关键词功能瘫掉。
+    #
+    # 配置项（`_conf_schema.json`）：
+    #   keyword_llm_enabled / keyword_llm_api_key / keyword_llm_base_url
+    #   keyword_llm_model  / keyword_llm_timeout
+
+    def _keyword_llm_enabled(self) -> bool:
+        """语义兜底总开关。**默认关** —— 它会产生费用与延迟，必须由用户显式打开。"""
+        try:
+            return bool(self._cfg("keyword_llm_enabled", False))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _keyword_llm_cfg(self) -> dict:
+        """把四个配置项收成一个 dict，顺手做清洗（超时夹范围、地址去尾斜杠）。"""
+        return {
+            "apiKey": str(self._cfg("keyword_llm_api_key", "") or "").strip(),
+            "baseUrl": str(self._cfg("keyword_llm_base_url", kwllm_lib.DEFAULT_BASE_URL) or "").strip(),
+            "model": str(self._cfg("keyword_llm_model", kwllm_lib.DEFAULT_MODEL) or "").strip(),
+            "timeout": self._cfg("keyword_llm_timeout", kwllm_lib.DEFAULT_TIMEOUT),
+        }
+
+    def _keyword_llm_state(self) -> dict:
+        """面板 / 诊断要的状态：开没开、能不能调、为什么不能调。
+
+        `why` 是给用户看的 —— 「开了却不生效」的两种典型（没填 key、没开总开关）
+        必须在界面上直说，否则用户只能对着一句不回的消息发愣。
+        """
+        st = kwllm_lib.status(self._keyword_llm_cfg())
+        enabled = self._keyword_llm_enabled()
+        if not enabled:
+            why = "已关闭"
+        elif not st["ready"]:
+            why = "已开启，但还没填 API Key"
+        else:
+            why = ""
+        st.update({"enabled": enabled, "why": why})
+        return st
+
+    @staticmethod
+    def _kw_llm_gap() -> int:
+        """同一会话两次语义判定之间的最小间隔（秒）。
+
+        写死 5 秒，不做成配置项：这是**防刷保护**，不是用户功能。一个人在群里连发
+        十句话，没必要让接口跟着跑十次；真需要更灵敏的人可以关掉语义兜底。
+        """
+        return 5
+
+    async def _keyword_llm_fallback(self, text: str, rows: list, umo: str):
+        """规则没命中时问一次大模型。返回 `(行下标, 行)` 或 None；**永不抛异常**。
+
+        调用前会检查：开关 → key → 会话间隔。任何一项不满足都只记账、不发请求，
+        原因写进 `_kw_stats["llmSkip"]`，`/关键词 诊断` 里能直接看到。
+        """
+        st = self._kw_stats
+        state = self._keyword_llm_state()
+        if not state.get("enabled"):
+            st["llmSkip"] = "语义兜底已关闭"
+            return None
+        if not state.get("ready"):
+            st["llmSkip"] = "语义兜底开了，但还没填 API Key"
+            self._kw_note(
+                "llm_nokey",
+                "[contest_daily] 语义兜底（keyword_llm_enabled=true）已开启，但还没填 API Key，"
+                "不会调用模型。面板 ⑦ 区或配置页填上即可；不想用就把它关掉",
+            )
+            return None
+        gap = self._kw_llm_gap()
+        now = time.time()
+        last = float(self._kw_llm_last.get(umo) or 0.0)
+        if gap and now - last < gap:
+            st["llmSkip"] = f"同一会话 {gap} 秒内只问一次模型（还剩 {int(gap - (now - last))}s）"
+            return None
+        self._kw_llm_last[umo] = now
+        if len(self._kw_llm_last) > 2000:  # 表别无限涨：只留最近一小时的
+            cutoff = now - 3600
+            self._kw_llm_last = {k: v for k, v in self._kw_llm_last.items() if v >= cutoff}
+
+        cfg = self._keyword_llm_cfg()
+        # 双保险：urlopen 自己有 timeout，但 DNS 解析不受它管辖。
+        # 再包一层 wait_for，保证**事件流**最多等这么久 —— 线程里那次请求会自己超时结束，
+        # 这里只是不再等它。群里一条消息不该为了一个可选的加分项卡住十几秒。
+        hard_timeout = kwllm_lib.clamp_timeout(cfg.get("timeout")) + 1
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(kwllm_lib.pick, text, rows, cfg),
+                timeout=hard_timeout,
+            )
+        except asyncio.TimeoutError:
+            st["llmCalls"] += 1
+            st["llmSkip"] = f"超过 {hard_timeout} 秒没有响应"
+            st["llmLast"] = f"调用失败（>{hard_timeout}s）：超时"
+            logger.warning(f"[contest_daily] 语义兜底超时（>{hard_timeout}s），已按未命中处理")
+            return None
+        except Exception as e:  # noqa: BLE001 pick 本身不抛，这里只是双保险
+            st["llmSkip"] = f"语义兜底异常：{type(e).__name__}: {e}"
+            return None
+
+        st["llmCalls"] += 1
+        idx = res.get("index")
+        if idx is None:
+            st["llmSkip"] = res.get("reason") or "没有命中"
+            kind = "调用失败" if res.get("error") else "未命中"
+            st["llmLast"] = f"{kind}（{res.get('ms', 0)} ms）" + (
+                f"：{res.get('reason')}" if res.get("reason") else ""
+            )
+            log = logger.warning if res.get("error") else logger.debug
+            log(
+                f"[contest_daily] 语义兜底{kind}：{text[:40]!r} —— {res.get('reason')} "
+                f"({res.get('ms', 0)} ms)"
+            )
+            return None
+        st["llmHits"] += 1
+        st["llmSkip"] = ""
+        st["llmLast"] = f"命中第 {int(idx) + 1} 行（{res.get('ms', 0)} ms）"
+        row = res.get("row") or rows[int(idx)]
+        logger.info(
+            f"[contest_daily] 语义兜底命中第 {int(idx) + 1} 行「{row.get('keywords')}」"
+            f"（{res.get('ms', 0)} ms，模型回了 {res.get('answer') or '?'}）：{umo}"
+        )
+        return int(idx), row
+
     def _set_cfg_value(self, key: str, value) -> str:
         """写一个配置项并落盘；返回错误文案（空串 = 成功）。面板/指令改配置都走这里。"""
+        return self._set_cfg_values({key: value})
+
+    def _set_cfg_values(self, pairs: dict) -> str:
+        """一次写多个配置项，**只落盘一次**；返回错误文案（空串 = 成功）。
+
+        面板保存「语义兜底」那几个字段时要用 —— 分五次写会触发五次 save_config，
+        慢不说，中间某次失败还会留下「半套新配置」的烂摊子。
+        """
         try:
-            self.config[key] = value  # type: ignore[index]
+            for k, v in (pairs or {}).items():
+                self.config[k] = v  # type: ignore[index]
         except Exception as e:  # noqa: BLE001
             return f"写入配置失败：{type(e).__name__}: {e}"
         save = getattr(self.config, "save_config", None)
@@ -1174,6 +1322,8 @@ class ContestDailyPlugin(Star):
             "stopLlm": self._keyword_stop_llm(),
             "wordGate": self._keyword_word_gate(),
             "segmenter": keyword_lib.gate_status(),
+            # 语义兜底（1.9.3）：**不返回密钥原文**，只给掩码与「能不能用」
+            "llm": self._keyword_llm_state(),
             "items": items,
             "rows": len(rows),
             "problems": [{"row": i, "why": why} for i, why in info.get("problems") or []],
@@ -1964,17 +2114,26 @@ class ContestDailyPlugin(Star):
             except Exception:  # noqa: BLE001
                 pass
 
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
             hit = keyword_lib.match(text, rows, gate=self._keyword_word_gate())
+            via = "规则"
             if not hit:
-                st["lastSkip"] = "没有命中任何一行"
-                logger.debug(
-                    f"[contest_daily] 关键词未命中：{text[:40]!r}（表 {len(rows)} 行，会话 "
-                    f"{getattr(event, 'unified_msg_origin', '')}）"
-                )
-                return
+                # 规则没命中 —— 开了语义兜底就问一次模型。
+                # 它自己会处理「没开 / 没填 key / 还在间隔内」这几种情况，并把原因记进
+                # `llmSkip`；这里不用再判一遍，免得两处口径打架。
+                hit = await self._keyword_llm_fallback(text, rows, umo)
+                via = "语义"
+                if not hit:
+                    why = "没有命中任何一行"
+                    if self._keyword_llm_enabled():
+                        why += f"（语义兜底：{st.get('llmSkip') or '未命中'}）"
+                    st["lastSkip"] = why
+                    logger.debug(
+                        f"[contest_daily] 关键词未命中：{text[:40]!r}（表 {len(rows)} 行，会话 {umo}）"
+                    )
+                    return
             index, row = hit
             kws = str(row.get("keywords") or "")
-            umo = str(getattr(event, "unified_msg_origin", "") or "")
             now = time.time()
             cd = self._keyword_cooldown()
             key = f"{umo}|{keyword_lib.normalize(kws)}"
@@ -1991,7 +2150,7 @@ class ContestDailyPlugin(Star):
                 self._kw_last_hit = {k: v for k, v in self._kw_last_hit.items() if v >= cutoff}
 
             st["hit"] += 1
-            st["lastHit"] = kws
+            st["lastHit"] = kws if via == "规则" else f"{kws}（语义兜底）"
             st["lastSkip"] = ""
             tag = f"{umo}|{kws}"
             if tag in self._kw_seen:
@@ -1999,7 +2158,7 @@ class ContestDailyPlugin(Star):
             else:
                 self._kw_seen.add(tag)
                 logger.info(
-                    f"[contest_daily] 关键词命中「{kws}」（表格第 {index + 1} 行）→ 已回复：{umo}"
+                    f"[contest_daily] 关键词命中「{kws}」（{via}，表格第 {index + 1} 行）→ 已回复：{umo}"
                 )
 
             yield event.plain_result(str(row.get("reply") or ""))
@@ -2145,6 +2304,17 @@ class ContestDailyPlugin(Star):
                 hint = await asyncio.to_thread(self._keyword_platform_hint)
                 if hint:
                     logger.warning(f"[contest_daily] {hint}")
+                # 语义兜底（1.9.3）：开了却没配 key，是「以为接上了其实没接」的典型现场
+                llm = self._keyword_llm_state()
+                if llm.get("enabled") and not llm.get("ready"):
+                    logger.warning(
+                        "[contest_daily] 语义兜底已开启，但还没填 API Key —— 不会调用模型。"
+                        "面板 ⑦ 区或配置页填上即可；不想用就把它关掉"
+                    )
+                elif llm.get("enabled"):
+                    logger.info(
+                        f"[contest_daily] 语义兜底已就绪：{llm.get('model')} @ {llm.get('baseUrl')}"
+                    )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[contest_daily] 关键词预检跳过: {type(e).__name__}: {e}")
 
@@ -3151,11 +3321,169 @@ class ContestDailyPlugin(Star):
             logger.info(f"[contest_daily] 面板{'开启' if want else '关闭'}分词门槛")
             return _jresp({"ok": True, "message": msg, "keywords": panel})
 
+        # ---- 语义兜底（1.9.3）----
+        #
+        # 保存与「试一句」分成两个动作，是因为它们的语义完全不同：
+        #   * llm_save —— 落盘，改的是**以后每次**调用的配置；
+        #   * llm_test —— 不落盘，用面板上**当前这组**参数打一次真接口，
+        #                 让用户「先验证、再保存」。不然改完地址得先存一次
+        #                 （万一填错还得改回来）才能知道通不通。
+        if action in ("llm_save", "llm", "模型"):
+            pairs: dict = {}
+            # 开关：认 bool，也认前端可能传来的字符串
+            if "enabled" in params:
+                raw = params.get("enabled")
+                if isinstance(raw, bool):
+                    on = raw
+                else:
+                    on = str(raw).strip().lower() in ("1", "true", "on", "yes", "开", "开启")
+                pairs["keyword_llm_enabled"] = on
+
+            if "baseUrl" in params:
+                raw = str(params.get("baseUrl") or "").strip()
+                # 只允许 http(s)：这是个「让服务器去请求某个地址」的入口，
+                # 放进 file:// 之类的协议等于给了一个读本地文件的通道。
+                if raw and not re.match(r"^https?://", raw, re.I):
+                    return _jresp(
+                        {
+                            "ok": False,
+                            "message": "接口地址要以 http:// 或 https:// 开头",
+                            "keywords": panel,
+                            "llm": self._keyword_llm_state(),
+                        }
+                    )
+                # 存清洗后的值：配置页里看到的和实际请求的一致（不会带着 /chat/completions）
+                pairs["keyword_llm_base_url"] = kwllm_lib.normalize_base(raw)
+
+            if "model" in params:
+                raw = " ".join(str(params.get("model") or "").split())
+                if len(raw) > 100:
+                    return _jresp(
+                        {
+                            "ok": False,
+                            "message": "模型名太长了（上限 100 字）",
+                            "keywords": panel,
+                            "llm": self._keyword_llm_state(),
+                        }
+                    )
+                pairs["keyword_llm_model"] = kwllm_lib.normalize_model(raw)
+
+            if "timeout" in params:
+                try:
+                    t = int(float(params.get("timeout")))
+                except (TypeError, ValueError):
+                    return _jresp(
+                        {
+                            "ok": False,
+                            "message": "超时时间要是秒数（3~60）",
+                            "keywords": panel,
+                            "llm": self._keyword_llm_state(),
+                        }
+                    )
+                pairs["keyword_llm_timeout"] = max(
+                    kwllm_lib.MIN_TIMEOUT, min(kwllm_lib.MAX_TIMEOUT, t)
+                )
+
+            # 密钥：空串 = 「不改」而不是「清空」。
+            # 面板永远只显示掩码，用户没动那个框就还是空 —— 把空当成清空的话，
+            # 每次改模型名都会顺手把 key 抹掉。要清空必须显式传 __clear__。
+            key_raw = params.get("apiKey")
+            if isinstance(key_raw, str):
+                k = key_raw.strip()
+                if k == "__clear__":
+                    pairs["keyword_llm_api_key"] = ""
+                elif k:
+                    pairs["keyword_llm_api_key"] = k
+
+            if pairs:
+                why = await asyncio.to_thread(self._set_cfg_values, pairs)
+                if why:
+                    return _jresp({"ok": False, "message": why, "keywords": panel, "llm": self._keyword_llm_state()})
+                logger.info(
+                    "[contest_daily] 面板更新语义兜底配置："
+                    + "、".join(sorted(pairs))
+                    + ("" if "keyword_llm_api_key" not in pairs else "（密钥已更新）")
+                )
+            state = self._keyword_llm_state()
+            panel = self._panel_keywords()
+            if not state.get("enabled"):
+                msg = "已关闭语义兜底 —— 关键词只按本地规则匹配，不调用任何模型"
+            elif not state.get("ready"):
+                msg = "已开启语义兜底，但还缺 API Key —— 填上之后才会真正调用"
+            else:
+                msg = f"语义兜底已就绪：{state.get('model')} @ {state.get('baseUrl')}"
+            return _jresp({"ok": True, "message": msg, "keywords": panel, "llm": state})
+
+        if action in ("llm_test", "模型测试"):
+            text = str(params.get("text") or "").strip()
+            if not text:
+                return _jresp(
+                    {"ok": False, "message": "先输入一句话再测", "llm": self._keyword_llm_state()}
+                )
+            rows = self._keyword_rows()
+            if not rows:
+                return _jresp(
+                    {
+                        "ok": False,
+                        "message": "表里还没有一行可用（每行要有关键词和回答），先加一行再测",
+                        "llm": self._keyword_llm_state(),
+                    }
+                )
+            cfg = self._keyword_llm_cfg()
+            # 面板上还没保存的临时参数优先（这样「改完直接试」才有意义）
+            for field in ("baseUrl", "model"):
+                v = params.get(field)
+                if isinstance(v, str) and v.strip():
+                    cfg[field] = v.strip()
+            if params.get("timeout") not in (None, ""):
+                cfg["timeout"] = params.get("timeout")
+            tmp_key = params.get("apiKey")
+            if isinstance(tmp_key, str) and tmp_key.strip() and tmp_key.strip() != "__clear__":
+                cfg["apiKey"] = tmp_key.strip()
+
+            try:
+                res = await asyncio.to_thread(kwllm_lib.pick, text, rows, cfg)
+            except Exception as e:  # noqa: BLE001 pick 本身不抛，双保险
+                return _jresp(
+                    {
+                        "ok": False,
+                        "message": f"测试失败：{type(e).__name__}: {e}",
+                        "llm": self._keyword_llm_state(),
+                    }
+                )
+            idx = res.get("index")
+            out = {
+                "ok": True,
+                "llm": self._keyword_llm_state(),
+                "result": {
+                    "index": idx,
+                    "keywords": (res.get("row") or {}).get("keywords") or "",
+                    "reply": (res.get("row") or {}).get("reply") or "",
+                    "answer": res.get("answer") or "",
+                    "reason": res.get("reason") or "",
+                    "ms": int(res.get("ms") or 0),
+                },
+            }
+            if idx is None:
+                msg = f"模型判定：不相关（{res.get('ms', 0)} ms）"
+                if res.get("reason"):
+                    msg += f"\n原因：{res['reason']}"
+                # `error=True` 表示这次根本没跑通（没 key / 连不上 / 接口报错），
+                # 不能算「测试成功」—— 否则用户会以为「通了，只是这句不相关」。
+                out["ok"] = not res.get("error")
+                out["message"] = msg
+                return _jresp(out)
+            out["message"] = (
+                f"模型判定：命中第 {int(idx) + 1} 行【{(res.get('row') or {}).get('keywords')}】"
+                f"（{res.get('ms', 0)} ms，模型回了 {res.get('answer') or '?'}）"
+            )
+            return _jresp(out)
+
         if action not in ("save", "保存", "set"):
             return _jresp(
                 {
                     "ok": False,
-                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / gate / test）",
+                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / gate / llm_save / llm_test / test）",
                     "keywords": panel,
                 }
             )
@@ -3980,6 +4308,27 @@ class ContestDailyPlugin(Star):
                 return f"已开但词表不可用（{st.get('error') or '未知原因'}），实际走子串匹配"
             return f"开启（内置词表 {st.get('words', 0):,} 词）"
 
+        def _llm_brief() -> str:
+            """语义兜底的一行摘要（给关键词表头用，别太长）。"""
+            s = self._keyword_llm_state()
+            if not s.get("enabled"):
+                return "关闭"
+            if not s.get("ready"):
+                return "已开，缺 API Key"
+            return f"已开（{s.get('model')}）"
+
+        def _llm() -> str:
+            """语义兜底的完整状态（给诊断用：地址、模型、密钥掩码、超时）。"""
+            s = self._keyword_llm_state()
+            if not s.get("enabled"):
+                return "关闭（不调用任何模型）"
+            if not s.get("ready"):
+                return "已开启，但还没填 API Key —— 不会调用"
+            return (
+                f"{s.get('model')} @ {s.get('baseUrl')}"
+                f"（密钥 {s.get('keyMask') or '(空)'}，超时 {s.get('timeout')}s）"
+            )
+
         def _brief(text: str, n: int = 40) -> str:
             one = " ".join(str(text or "").split())
             return one if len(one) <= n else one[:n] + "…"
@@ -3999,6 +4348,7 @@ class ContestDailyPlugin(Star):
                 "",
                 f"共 {len(items)} 行 / {sum(len(keyword_lib.split_keywords(i['keywords'])) for i in items)} 个关键词"
                 f"；冷却 {self._keyword_cooldown()} 秒",
+                f"语义兜底（大模型）：{_llm_brief()}",
                 "加：/关键词 加 词1,词2 = 回答",
                 "改：/关键词 改 词 = 新回答　删：/关键词 删 词",
                 "诊断：/关键词 诊断",
@@ -4053,9 +4403,16 @@ class ContestDailyPlugin(Star):
                 + (f"，另有 {unusable} 行不完整" if unusable else ""),
                 f"· 冷却：{self._keyword_cooldown()} 秒",
                 f"· 分词门槛：{_gate()}",
+                f"· 语义兜底：{_llm()}",
                 f"· 本进程收到：{st.get('seen', 0)} 条消息（群 {st.get('group', 0)}）"
                 f"，命中并回复 {st.get('hit', 0)} 次",
             ]
+            # 语义兜底的调用情况：只在开过时才显示，否则是三条没意义的 0
+            if st.get("llmCalls") or self._keyword_llm_enabled():
+                lines.append(
+                    f"· 语义兜底调用：{st.get('llmCalls', 0)} 次，命中 {st.get('llmHits', 0)} 次"
+                    + (f"；最近一次：{st['llmLast']}" if st.get("llmLast") else "")
+                )
             probs = info.get("problems") or []
             if probs:
                 lines.append("· 不完整的行：")

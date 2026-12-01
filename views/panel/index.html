@@ -590,6 +590,34 @@
         </div>
         <pre id="kw-test-out" class="preview">—</pre>
       </div>
+
+      <div class="npreview">
+        <div class="label">语义兜底（大模型）—— 只在本地规则一个都没命中时调用</div>
+        <div class="hint" id="kw-llm-hint" style="margin:6px 0 8px"></div>
+        <div class="toolbar">
+          <label class="switch"><input type="checkbox" id="kw-llm" /> 开启语义兜底</label>
+        </div>
+        <div class="toolbar">
+          <input id="kw-llm-base" class="new-input" type="text" style="flex:1 1 260px"
+                 placeholder="https://api.openai.com/v1" />
+          <input id="kw-llm-model" class="new-input" type="text" style="flex:0 1 170px"
+                 placeholder="gpt-4o-mini" />
+          <input id="kw-llm-timeout" class="new-input" type="number" min="3" max="60"
+                 style="flex:0 1 88px" placeholder="8 秒" />
+        </div>
+        <div class="toolbar">
+          <input id="kw-llm-key" class="new-input" type="password" autocomplete="new-password"
+                 style="flex:1 1 240px" placeholder="API Key（留空 = 不修改）" />
+          <button class="mini" id="btn-kw-llm-clear">清除密钥</button>
+          <button class="mini primary" id="btn-kw-llm-save">保存</button>
+        </div>
+        <div class="toolbar">
+          <input id="kw-llm-test-input" class="new-input" type="text" style="flex:1 1 300px"
+                 placeholder="输入一句话，看模型会不会命中某一行" />
+          <button class="mini" id="btn-kw-llm-test">测试模型</button>
+        </div>
+        <pre id="kw-llm-out" class="preview">—</pre>
+      </div>
     </div>
 
     <div class="panel">

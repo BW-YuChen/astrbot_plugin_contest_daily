@@ -92,6 +92,18 @@ const els = {
   btnKwTest: $("btn-kw-test"),
   kwTestInput: $("kw-test-input"),
   kwTestOut: $("kw-test-out"),
+  // 语义兜底（1.9.3）
+  kwLlm: $("kw-llm"),
+  kwLlmHint: $("kw-llm-hint"),
+  kwLlmBase: $("kw-llm-base"),
+  kwLlmModel: $("kw-llm-model"),
+  kwLlmTimeout: $("kw-llm-timeout"),
+  kwLlmKey: $("kw-llm-key"),
+  btnKwLlmClear: $("btn-kw-llm-clear"),
+  btnKwLlmSave: $("btn-kw-llm-save"),
+  btnKwLlmTest: $("btn-kw-llm-test"),
+  kwLlmTestInput: $("kw-llm-test-input"),
+  kwLlmOut: $("kw-llm-out"),
 };
 
 /** 面板的本地状态：会话清单、勾选集合、提醒计划、本轮选中的比赛、名言库、缓存 */
@@ -110,9 +122,12 @@ const state = {
   keywords: {
     enabled: false, paused: false, cooldown: 30, items: [], problems: [],
     wordGate: true, segmenter: {},
+    llm: { enabled: false, ready: false, why: "", baseUrl: "", model: "", keyMask: "", timeout: 8 },
     maxRows: 50, maxKeywords: 10, maxKeywordLen: 30, maxReplyLen: 500, platformHint: "",
   },
   kwDraft: [],
+  // 语义兜底的三个输入框被用户改过没有 —— 改过就别用服务端数据覆盖
+  llmDirty: false,
 };
 
 /** 后端若返回 {status:"ok", data:{...}}，bridge 会自动拆包；这里对两种形态都兼容。 */
@@ -993,6 +1008,162 @@ async function doKeywordGate() {
   }
 }
 
+/**
+ * 语义兜底的状态与字段（1.9.3）。
+ *
+ * 三个必须在界面上说清楚的状态：
+ *   * 关闭 —— 不调用任何模型；
+ *   * 开了但没 key —— 配了也不会生效（最常见的一种「以为接上了」）；
+ *   * 就绪 —— 顺便显示密钥掩码，用户才知道「到底填进去没有」。
+ *
+ * 输入框只在**用户没改过**时被服务端数据覆盖：否则每次刷新都会把正在填的地址冲掉。
+ */
+function setField(node, value) {
+  if (!node) return;
+  if (typeof document !== "undefined" && document.activeElement === node) return;
+  const v = value === undefined || value === null ? "" : String(value);
+  if (node.value !== v) node.value = v;
+}
+
+function renderLlmHint() {
+  const kw = state.keywords || {};
+  const llm = kw.llm || {};
+  if (els.kwLlm) els.kwLlm.checked = !!llm.enabled;
+  if (!state.llmDirty) {
+    setField(els.kwLlmBase, llm.baseUrl || "");
+    setField(els.kwLlmModel, llm.model || "");
+    setField(els.kwLlmTimeout, llm.timeout || "");
+  }
+  if (els.kwLlmKey) {
+    // 密钥永不回填（服务端也只给掩码），只改 placeholder 告诉用户当前状态
+    els.kwLlmKey.value = "";
+    els.kwLlmKey.placeholder = llm.hasKey
+      ? `已保存 ${llm.keyMask || "(已设置)"}（留空 = 不修改）`
+      : "API Key（还没填）";
+  }
+  if (!els.kwLlmHint) return;
+  let text = "";
+  if (!llm.enabled) {
+    text = "已关闭：关键词只按本地规则匹配，不调用任何模型。";
+  } else if (!llm.ready) {
+    text = "已开启，但还没填 API Key —— 现在不会调用模型。填上并保存后立刻生效。";
+  } else {
+    text = `已就绪：${llm.model} @ ${llm.baseUrl}（密钥 ${llm.keyMask}，超时 ${llm.timeout} 秒）。只在本地规则没命中时调用。`;
+  }
+  els.kwLlmHint.textContent = text;
+  els.kwLlmHint.classList.toggle("warn-text", !llm.enabled || !llm.ready);
+}
+
+/** 面板上「语义兜底」这一组字段的当前值（测试用；不走已保存的配置）。 */
+function llmFormBody() {
+  const body = {
+    baseUrl: (els.kwLlmBase && els.kwLlmBase.value) || "",
+    model: (els.kwLlmModel && els.kwLlmModel.value) || "",
+  };
+  const timeout = (els.kwLlmTimeout && els.kwLlmTimeout.value) || "";
+  if (timeout) body.timeout = timeout;
+  const key = (els.kwLlmKey && els.kwLlmKey.value) || "";
+  if (key.trim()) body.apiKey = key.trim(); // 空 = 用已保存的那个
+  return body;
+}
+
+async function doKeywordLlmSave() {
+  const btn = els.btnKwLlmSave;
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "保存中…";
+  }
+  clearBannerIn(els.kwBanner);
+  const body = Object.assign({ action: "llm_save", enabled: !!(els.kwLlm && els.kwLlm.checked) }, llmFormBody());
+  try {
+    const data = unwrap(await bridge.apiPost("keyword", body));
+    if (data && data.keywords) {
+      state.llmDirty = false;
+      applyKeywords(data.keywords, kwIsDirty());
+    }
+    if (!data || data.ok === false) {
+      bannerIn(els.kwBanner, "err", (data && data.message) || "保存失败");
+    } else {
+      bannerIn(els.kwBanner, "ok", data.message || "已保存");
+    }
+  } catch (e) {
+    bannerIn(els.kwBanner, "err", "保存失败：" + errText(e));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+}
+
+async function doKeywordLlmClear() {
+  if (!window.confirm("清除已保存的 API Key？\n\n清除后语义兜底会停止调用模型（本地关键词规则不受影响）。")) {
+    return;
+  }
+  const btn = els.btnKwLlmClear;
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "清除中…";
+  }
+  try {
+    const data = unwrap(await bridge.apiPost("keyword", { action: "llm_save", apiKey: "__clear__" }));
+    if (data && data.keywords) {
+      state.llmDirty = false;
+      applyKeywords(data.keywords, kwIsDirty());
+    }
+    if (!data || data.ok === false) {
+      bannerIn(els.kwBanner, "err", (data && data.message) || "清除失败");
+    } else {
+      bannerIn(els.kwBanner, "ok", "已清除 API Key");
+    }
+  } catch (e) {
+    bannerIn(els.kwBanner, "err", "清除失败：" + errText(e));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+}
+
+async function doKeywordLlmTest() {
+  const text = (els.kwLlmTestInput && els.kwLlmTestInput.value) || "";
+  if (!text.trim()) {
+    if (els.kwLlmOut) els.kwLlmOut.textContent = "先输入一句话再测。";
+    return;
+  }
+  const btn = els.btnKwLlmTest;
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "请求中…";
+  }
+  if (els.kwLlmOut) els.kwLlmOut.textContent = "正在请求模型…";
+  const body = Object.assign({ action: "llm_test", text }, llmFormBody());
+  try {
+    const data = unwrap(await bridge.apiPost("keyword", body));
+    const res = (data && data.result) || {};
+    let out = (data && data.message) || "";
+    if (res.reply) out += `\n\n命中的回答：\n${res.reply}`;
+    out += "\n\n（这是语义判定的结果。群里仍然规则优先 —— 只有规则没命中才会用到它。）";
+    if (els.kwLlmOut) els.kwLlmOut.textContent = out.trim();
+    if (!data || data.ok === false) {
+      bannerIn(els.kwBanner, "err", (data && data.message) || "测试失败");
+    } else {
+      clearBannerIn(els.kwBanner);
+    }
+  } catch (e) {
+    if (els.kwLlmOut) els.kwLlmOut.textContent = "测试失败：" + errText(e);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+}
+
 function renderKwStatus() {
   if (!els.kwStatus) return;
   const kw = state.keywords || {};
@@ -1018,6 +1189,9 @@ function applyKeywords(data, onlyHeader) {
     problems: Array.isArray(data.problems) ? data.problems : [],
     wordGate: data.wordGate !== false,
     segmenter: (data.segmenter && typeof data.segmenter === "object") ? data.segmenter : {},
+    llm: (data.llm && typeof data.llm === "object")
+      ? data.llm
+      : { enabled: false, ready: false, why: "", baseUrl: "", model: "", keyMask: "", timeout: 8 },
     cooldown: Number(data.cooldown || 0),
     items: (data.items || []).map((it) => ({
       keywords: String((it && it.keywords) || ""),
@@ -1034,6 +1208,7 @@ function applyKeywords(data, onlyHeader) {
   };
   if (els.kwEnabled) els.kwEnabled.checked = !!state.keywords.enabled;
   renderGateHint();
+  renderLlmHint();
   if (els.kwPlatformHint) {
     els.kwPlatformHint.textContent = state.keywords.platformHint || "";
     els.kwPlatformHint.classList.toggle("show", !!state.keywords.platformHint);
@@ -1471,12 +1646,14 @@ function selectAll(pred) {
     els.noticePreview.textContent = "（不可用）";
     els.keywords.textContent = "（不可用）";
     els.kwTestOut.textContent = "（不可用）";
+    if (els.kwLlmOut) els.kwLlmOut.textContent = "（不可用）";
     [els.btnPush, els.btnRemind, els.btnReset, els.btnRefresh,
      els.btnAll, els.btnNone, els.btnUnread, els.btnQuoteAdd,
      els.btnQuoteReset, els.btnOnlyBlocked,
      els.btnNoticeAdd, els.btnNoticeReload, els.btnNoticeSave,
      els.btnKwAdd, els.btnKwReload, els.btnKwSave, els.btnKwTest,
-     els.kwEnabled].forEach((b) => {
+     els.btnKwLlmSave, els.btnKwLlmClear, els.btnKwLlmTest,
+     els.kwEnabled, els.kwLlm].forEach((b) => {
       if (b) b.disabled = true;
     });
     return;
@@ -1524,6 +1701,22 @@ function selectAll(pred) {
   if (els.btnKwTest) els.btnKwTest.addEventListener("click", doKeywordTest);
   if (els.kwEnabled) els.kwEnabled.addEventListener("change", doKeywordToggle);
   if (els.kwGate) els.kwGate.addEventListener("change", doKeywordGate);
+  // 语义兜底（1.9.3）：开关直接落盘（与其他两个开关一致），字段改动用「保存」
+  if (els.kwLlm) els.kwLlm.addEventListener("change", doKeywordLlmSave);
+  if (els.btnKwLlmSave) els.btnKwLlmSave.addEventListener("click", doKeywordLlmSave);
+  if (els.btnKwLlmClear) els.btnKwLlmClear.addEventListener("click", doKeywordLlmClear);
+  if (els.btnKwLlmTest) els.btnKwLlmTest.addEventListener("click", doKeywordLlmTest);
+  [els.kwLlmBase, els.kwLlmModel, els.kwLlmTimeout, els.kwLlmKey].forEach((box) => {
+    if (box) box.addEventListener("input", () => { state.llmDirty = true; });
+  });
+  if (els.kwLlmTestInput) {
+    els.kwLlmTestInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        doKeywordLlmTest();
+      }
+    });
+  }
   if (els.kwTestInput) {
     els.kwTestInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
