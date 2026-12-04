@@ -312,7 +312,8 @@ function renderPlan() {
   } else {
     // 1.9.7：同一时刻开赛的多场会合并成一条 —— 在标题行先说清，否则「6 场」和
     // 「实际只收到 1 条」对不上，看着像漏了 5 场。
-    const mergeNote = meta.merge === false ? "" : " · 同一时刻多场合并成一条";
+    // 1.9.8：测试也走同一口径，所以「测试赛前提醒」点下去会直接看到合并后的样子。
+    const mergeNote = meta.merge === false ? "" : " · 同一时刻多场合并成一条（测试同样合并）";
     els.planHint.textContent =
       `开赛前 ${lead} 分钟提醒 · 未来 ${meta.hours || "?"} 小时内 ${meta.count || 0} 场${mergeNote}`;
   }

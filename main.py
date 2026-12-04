@@ -36,7 +36,8 @@
   /推送测试 [关键词…]  推一轮日报测试，验证主动消息权限（仅授权用户）。
                   带关键词 = 只推给备注/群号匹配的会话，避免打扰其它群。
                   1.8.5：与真实定时推送同口径（manual=False），文案一致才验得准
-  /提醒测试 [关键词…]  推一轮**赛前提醒**测试（任选一场比赛渲染；不写幂等，不影响正式提醒）
+  /提醒测试 [关键词…]  推一轮**赛前提醒**测试（任选一场比赛渲染；不写幂等，不影响正式提醒）。
+                  1.9.8：渲染口径与正式一致 —— 同一时刻开赛的几场合并成一条
   /群备注 [关键词] [备注]  给群绑自定义备注（群 ID 映射表），方便面板里选择；不填参数则查看
   /赛程 [天数]      查询未来 N 天比赛（默认取配置 upcoming_days，**最多 7 天**；
                   **含今天剩余场次**，今天算第 1 天——手动查时最关心今晚有没有比赛）
@@ -261,6 +262,19 @@ REMIND_PLAN_LIMIT = 30
 # 测试提醒消息末尾追加的说明：一眼区分「测试」与「正式提醒」，
 # 免得群里同学被一条假提醒带着去蹲一场不存在的比赛。
 REMIND_TEST_NOTE = "\n\n（本条为测试消息，可忽略～）"
+
+
+def _remind_test_note(count: int = 1) -> str:
+    """测试提醒末尾的说明。合并了几场就写几场 —— 群里一眼看出这是测试，
+    同时对得上「正式提醒就是这么一条」。单场时与 REMIND_TEST_NOTE 逐字节一致。
+    """
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        n = 1
+    if n <= 1:
+        return REMIND_TEST_NOTE
+    return f"\n\n（本条为测试消息，按正式口径合并了 {n} 场，可忽略～）"
 
 # 名言分类的「旧默认值」（1.8.6）：名言库从 3 类扩到 9 类之前，配置里存的就是这三项。
 # 升级后若配置仍是**恰好**这三项，视为「从未自定义过」，自动跟进新默认（见 _quote_cats）。
@@ -3125,6 +3139,9 @@ class ContestDailyPlugin(Star):
         ⚠️ 与定时提醒的关键区别：**绝不写幂等记录**（不调 mark_reminded）。
         否则「测完这场比赛」之后，真正的赛前提醒到点就被当成「已提醒过」跳过了
         —— 这是最阴的坑：用户以为测通了，结果当天群里一条真提醒都没收到。
+
+        1.9.8 起**渲染口径与正式一致**：同刻开赛的几场合并成一条（`remind_merge`
+        关掉时退回单场），这样点一下按钮看到的就是撞车那天群里的样子。
         """
         now = time.time()
         contests, _meta = await asyncio.to_thread(self.store.load_contests)
@@ -3147,7 +3164,21 @@ class ContestDailyPlugin(Star):
             lead = lead if lead > 0 else 15  # 关掉提醒时也得给个数字渲染出文案
         except Exception:  # noqa: BLE001
             lead = 15
-        text = render.render_reminder(contest, int(now), lead, tpl=self._templates()) + REMIND_TEST_NOTE
+        # 1.9.8：**测试也按正式口径合并** —— 同刻开赛的几场一起渲染成一条。
+        # 以前测试只发选中的那一场，用户点完按钮看不到「撞车那天群里到底长什么样」，
+        # 只能等真的撞车才知道多场排版对不对。合并开关关掉时退回单场，与正式行为一致。
+        merge = self._remind_merge_enabled()
+        start_at = int(contest.get("startAt") or 0)
+        group = [contest]
+        if merge and start_at:
+            bucket = start_at // 60  # 与面板 mergeCount 同口径：开赛时刻精确到分钟
+            same = [c for c in contests if int(c.get("startAt") or 0) // 60 == bucket]
+            if same:
+                group = same
+        text = (
+            render.render_reminder_group(group, int(now), lead, tpl=self._templates())
+            + _remind_test_note(len(group))
+        )
 
         recipients = list(targets) if targets is not None else list(subs)
         res: dict = {
@@ -3168,14 +3199,15 @@ class ContestDailyPlugin(Star):
             "lead": lead,
             "noIdempotent": True,
         }
-        # 1.9.7：正式提醒会把**同一时刻**的几场并成一条。测试只发选中的那一场，
-        # 不说明的话，用户点完测试会以为正式也只发这一场（或者反过来，以为要收好几条）。
-        _start = int(contest.get("startAt") or 0)
+        # 两个数分开记：`mergeCount` = 这一时刻一共几场（提示用），
+        # `mergedCount` = 本条测试消息里实际含几场。合并关掉时前者 >1、后者 =1，
+        # 提示文案才不会把「测试逐场发」说成「已经合并」。
         res["mergeCount"] = (
-            len([c for c in contests if int(c.get("startAt") or 0) // 60 == _start // 60])
-            if _start
+            len([c for c in contests if int(c.get("startAt") or 0) // 60 == start_at // 60])
+            if start_at
             else 1
         )
+        res["mergedCount"] = len(group)
         sent = 0
         denied: list[str] = []
         failed: list[str] = []
@@ -3202,17 +3234,21 @@ class ContestDailyPlugin(Star):
         if miss:
             shown = "、".join(miss[:3]) + (f" 等 {len(miss)} 个" if len(miss) > 3 else "")
             tail += f"；未送出：{shown}"
+        merge_log = f"，合并 {len(group)} 场" if len(group) > 1 else ""
         logger.info(
-            f"[contest_daily] 赛前提醒测试（{res['contestTitle']}）已推送 "
+            f"[contest_daily] 赛前提醒测试（{res['contestTitle']}{merge_log}）已推送 "
             f"{sent}/{len(recipients)} 个会话{tail}（不记入「已提醒」，不影响正式提醒）"
         )
         res.update({"sent": sent, "denied": len(denied), "failed": len(failed)})
         merge_note = ""
         try:
-            if int(res.get("mergeCount") or 1) > 1 and self._remind_merge_enabled():
+            merged = int(res.get("mergedCount") or 1)
+            if merged > 1:
+                merge_note = f"（按正式口径合并了 {merged} 场，群里看到的就是这一条）"
+            elif int(res.get("mergeCount") or 1) > 1:
                 merge_note = (
                     f"（这一时刻还有 {int(res['mergeCount']) - 1} 场，"
-                    "正式提醒会把它们合并成 1 条；测试只发这一场）"
+                    "但「同一时刻多场合并」已关掉，正式提醒会逐场各发一条）"
                 )
         except Exception:  # noqa: BLE001 提示算不出来也不能影响测试结果
             merge_note = ""

@@ -84,7 +84,7 @@ MAX_HINT = 60
 # 「拉取可用模型」最多回多少个名字：有的聚合服务一口气几百个，面板放不下也用不着
 MAX_MODELS = 200
 
-USER_AGENT = "astrbot-plugin-contest-daily/1.9.6"
+USER_AGENT = "astrbot-plugin-contest-daily/1.9.8"
 
 # ---------------------------------------------------------------- 供应商预设
 #
