@@ -137,7 +137,7 @@ DEFAULT_TEMPLATES = {
         "atcoder": "AtCoder",
         "luogu": "洛谷",
     },
-    # 赛前提醒：整条消息的模板
+    # 赛前提醒：单场时的整条消息模板
     "remind_template": (
         "⏰ {platform} 比赛即将开始\n"
         "🏷 {title}\n"
@@ -146,6 +146,20 @@ DEFAULT_TEMPLATES = {
         "🔗 {url}\n"
         "🚩大家加油哦"
     ),
+    # 赛前提醒（1.9.7）：**同一轮扫描里要发给同一个群的多场比赛合并成一条**。
+    # 撞点是常态 —— CF / 牛客 / 其它平台经常整点同时开赛，原来一个群会连收好几条，
+    # 群里像被刷屏。下面四个键只在「多场」时生效；**单场仍然只认 remind_template**，
+    # 所以升级不会改变单场提醒的观感，用户自定义的 remind_template 也照旧。
+    "remind_group_title": "⏰ 有 {count} 场比赛即将开始",          # 留空 = 不加标题
+    "remind_group_item": (
+        "{emoji} {platform}\n"
+        "🏷 {title}\n"
+        "🕐 {datetime}（北京时间）\n"
+        "⌛️时长{minutes}分钟\n"
+        "🔗 {url}"
+    ),
+    "remind_group_divider": "\n\n",                              # 条目之间（留空 = 单换行）
+    "remind_group_footer": "🚩大家加油哦",                        # 只出现一次（留空 = 不加）
     # 每日日报（每条比赛后面换行附上链接，和赛前提醒保持一致的观感）
     "daily_title": "🌅 今日比赛日报",
     "daily_section": "— {platform} —\n{items}",
@@ -202,6 +216,10 @@ EMPTY_MEANINGFUL = {
     "upcoming_capped_note",
     "upcoming_fetch_time",
     "daily_notice_divider",
+    # 1.9.7：合并提醒的标题 / 分隔 / 结尾，留空都是**有意义**的（不加这一块）
+    "remind_group_title",
+    "remind_group_footer",
+    "remind_group_divider",
 }
 
 # 全部标准占位符名。模板里写这些名字（任意大小写）时原样保留，不做别名转换。
@@ -534,6 +552,9 @@ def _item_kwargs(c: dict, t: dict, now_ts: int | None = None) -> dict:
         "url": c.get("url", ""),
         "platform": _platform_name(t, c.get("source", "")),
         "source": c.get("source", ""),
+        # 1.9.7：合并提醒里用平台方块 emoji 打头，一眼能分清哪几场是哪个平台。
+        # 单场模板里写 {emoji} 同样可用（以前写它只会得到空串）。
+        "emoji": (t.get("platform_emoji") or {}).get(c.get("source", ""), ""),
     }
 
 
@@ -663,6 +684,58 @@ def render_reminder(c: dict, now_ts: int, lead_minutes: int = 15, tpl: dict | No
     kw = _item_kwargs(c, t, now_ts)
     kw["minutes_ahead"] = lead_minutes
     return _safe_format(t["remind_template"], **kw)
+
+
+def render_reminder_group(
+    contests: list[dict], now_ts: int, lead_minutes: int = 15, tpl: dict | None = None
+) -> str:
+    """多场比赛的赛前提醒 —— **同一时刻开赛的几场合并成一条消息**（1.9.7）。
+
+    为什么需要它：CF / 牛客 / 其它平台整点撞车是常态，原来的实现是「一场一条」，
+    同一个群会连收 3~4 条几乎一样的提醒，等于自己刷自己的屏。
+
+    **只有 1 场时直接走 `render_reminder`** —— 单场观感与旧版逐字节一致，
+    用户自定义的 `remind_template` 继续生效，升级不会让常见情形变样。
+
+    多场时是三段结构，都可以单独改、也可以留空（见 EMPTY_MEANINGFUL）：
+
+        {remind_group_title}     默认「⏰ 有 3 场比赛即将开始」
+        {remind_group_item}      每场一段，平台 emoji 打头
+        {remind_group_footer}    默认「🚩大家加油哦」，整条消息里只出现一次
+
+    条目按「开赛时刻 → 平台 → 标题」排序：同一批的顺序稳定，群里每次看到一致。
+    """
+    items = [c for c in (contests or []) if isinstance(c, dict)]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return render_reminder(items[0], now_ts, lead_minutes, tpl=tpl)
+
+    t = merge_templates(tpl)
+    ordered = sorted(
+        items,
+        key=lambda c: (
+            int(c.get("startAt") or 0),
+            str(c.get("source") or ""),
+            str(c.get("title") or ""),
+        ),
+    )
+    blocks = [_safe_format(t.get("remind_group_item") or "{title}", **_item_kwargs(c, t, now_ts))
+              for c in ordered]
+
+    sep = t.get("remind_group_divider")
+    # 留空（EMPTY_MEANINGFUL 里）表示「不要空行」，退回单换行 —— 而不是把条目粘成一坨
+    body = (sep if isinstance(sep, str) and sep else "\n").join(blocks)
+
+    parts: list[str] = []
+    title = _safe_format(t.get("remind_group_title") or "", count=len(blocks)).strip()
+    if title:
+        parts.append(title)
+    parts.append(body)
+    footer = (t.get("remind_group_footer") or "").strip()
+    if footer:
+        parts.append(footer)
+    return "\n\n".join(parts)
 
 
 # ======================= 每日日报 =======================

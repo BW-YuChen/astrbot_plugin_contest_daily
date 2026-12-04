@@ -159,7 +159,35 @@ class Store:
     def mark_reminded(self, contest_id: str, umo: str, start_at: int) -> None:
         with _lock:
             d = self.load_sent()
-            d["reminded"][f"{contest_id}|{umo}"] = start_at
+            reminded = d.get("reminded")
+            if not isinstance(reminded, dict):  # 老文件 / 手改坏了都兜一下
+                reminded = {}
+                d["reminded"] = reminded
+            reminded[f"{contest_id}|{umo}"] = start_at
+            _write_json(self.sent_file, d)
+
+    def mark_reminded_many(self, rows: list[tuple[str, str, int]]) -> None:
+        """一次写盘标记多条「某场已在某会话提醒过」（1.9.7）。
+
+        `rows` 是 `(contest_id, umo, start_at)` 的序列。合并提醒一条消息覆盖 N 场比赛，
+        逐条调 `mark_reminded` 就是 N 次「读-改-写 sent_log.json」；十场同刻开赛、
+        多个群都在推的时候，这个往返次数很没必要。合并成一次读写，语义完全一致。
+        """
+        pairs = [
+            (str(cid), str(umo), int(at or 0))
+            for cid, umo, at in (rows or [])
+            if str(cid or "") and str(umo or "")
+        ]
+        if not pairs:
+            return
+        with _lock:
+            d = self.load_sent()
+            reminded = d.get("reminded")
+            if not isinstance(reminded, dict):  # 老文件 / 手改坏了都兜一下
+                reminded = {}
+                d["reminded"] = reminded
+            for cid, umo, at in pairs:
+                reminded[f"{cid}|{umo}"] = at
             _write_json(self.sent_file, d)
 
     def has_reminded(self, contest_id: str, umo: str) -> bool:

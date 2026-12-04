@@ -310,7 +310,11 @@ function renderPlan() {
   if (meta.enabled === false) {
     els.planHint.textContent = "提醒已关闭";
   } else {
-    els.planHint.textContent = `开赛前 ${lead} 分钟提醒 · 未来 ${meta.hours || "?"} 小时内 ${meta.count || 0} 场`;
+    // 1.9.7：同一时刻开赛的多场会合并成一条 —— 在标题行先说清，否则「6 场」和
+    // 「实际只收到 1 条」对不上，看着像漏了 5 场。
+    const mergeNote = meta.merge === false ? "" : " · 同一时刻多场合并成一条";
+    els.planHint.textContent =
+      `开赛前 ${lead} 分钟提醒 · 未来 ${meta.hours || "?"} 小时内 ${meta.count || 0} 场${mergeNote}`;
   }
 
   if (!items.length) {
@@ -349,6 +353,12 @@ function renderPlan() {
     if (it.phase === "window") li.appendChild(statusTag("failed", "正在提醒窗口内"));
     else if (it.phase === "off") li.appendChild(statusTag("skipped", "提醒已关闭"));
     else li.appendChild(statusTag("info", "待提醒"));
+
+    // 1.9.7：与它同一时刻开赛的还有几场 —— 这些会一起装进同一条消息，
+    // 所以「待提醒」的场次不一定等于「会发几条」。
+    if (meta.merge !== false && Number(it.mergeCount) > 1) {
+      li.appendChild(statusTag("info", `同时刻 ${it.mergeCount} 场 → 合并 1 条`));
+    }
 
     if (it.remindedCount > 0) {
       li.appendChild(

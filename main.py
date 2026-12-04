@@ -7,6 +7,9 @@
      不含「自主创建赛」，见配置 nowcoder_categories）
   2. 每天定时把日报推到所有订阅群
   3. 每场比赛开赛前 15 分钟推送提醒（分钟级扫描 + 幂等去重）
+     **1.9.7 起同一时刻开赛的多场合并成一条**：一轮扫描里要发给同一个群的多场
+     （CF / 牛客整点撞车很常见）装进同一条消息，不再一个群连收好几条刷屏；
+     单场时文案与旧版完全一致。关掉 `remind_merge` 可退回「一场一条」。
      ⚠️ 定时推送（2/3）走的是**主动消息**。若机器人尚未上线（或平台未放开该权限），
         会收到 40034102「主动消息失败，无权限」——注意它和 40034100「超过频控限制」
         是两码事：频控等额度恢复即可，无权限与条数无关。**换 API / 换推送插件都绕不过去**：
@@ -870,6 +873,13 @@ class ContestDailyPlugin(Star):
         "platform_names",
         "platform_emoji",
         "remind_template",
+        # 1.9.7：同一轮要给同一个群发多场比赛时，合并成一条（单场仍只认 remind_template）。
+        # ⚠️ 只加 schema 不加这个元组 = 配置改了不生效（1.8.10 在 daily_notice_divider
+        # 上踩过一模一样的坑，详见那行的注释）。
+        "remind_group_title",
+        "remind_group_item",
+        "remind_group_divider",
+        "remind_group_footer",
         "daily_title",
         "daily_section",
         "daily_item",
@@ -3073,6 +3083,15 @@ class ContestDailyPlugin(Star):
                 }
             )
         items.sort(key=lambda x: x["remindAt"])
+        # 1.9.7：同一时刻开赛的多场会被**合并成一条提醒**。面板必须能提前看到这件事，
+        # 否则「这里有 5 场」和「实际只发 1 条」对不上，用户会以为漏提醒了。
+        # 按开赛时刻精确到分钟分桶（同一 tick 扫描发现的那一批，基本就落在一个桶里）。
+        bucket: dict[int, int] = {}
+        for it in items:
+            k = int(it["startAt"]) // 60
+            bucket[k] = bucket.get(k, 0) + 1
+        for it in items:
+            it["mergeCount"] = bucket.get(int(it["startAt"]) // 60)
         truncated = len(items) > limit
         plan_meta = {
             "lead": lead,
@@ -3081,6 +3100,7 @@ class ContestDailyPlugin(Star):
             "count": len(items),
             "truncated": truncated,
             "enabled": lead > 0,
+            "merge": self._remind_merge_enabled(),
         }
         return items[:limit], plan_meta
 
@@ -3148,6 +3168,14 @@ class ContestDailyPlugin(Star):
             "lead": lead,
             "noIdempotent": True,
         }
+        # 1.9.7：正式提醒会把**同一时刻**的几场并成一条。测试只发选中的那一场，
+        # 不说明的话，用户点完测试会以为正式也只发这一场（或者反过来，以为要收好几条）。
+        _start = int(contest.get("startAt") or 0)
+        res["mergeCount"] = (
+            len([c for c in contests if int(c.get("startAt") or 0) // 60 == _start // 60])
+            if _start
+            else 1
+        )
         sent = 0
         denied: list[str] = []
         failed: list[str] = []
@@ -3179,7 +3207,16 @@ class ContestDailyPlugin(Star):
             f"{sent}/{len(recipients)} 个会话{tail}（不记入「已提醒」，不影响正式提醒）"
         )
         res.update({"sent": sent, "denied": len(denied), "failed": len(failed)})
-        res["message"] = f"送达 {sent}/{len(recipients)} 个会话{tail}"
+        merge_note = ""
+        try:
+            if int(res.get("mergeCount") or 1) > 1 and self._remind_merge_enabled():
+                merge_note = (
+                    f"（这一时刻还有 {int(res['mergeCount']) - 1} 场，"
+                    "正式提醒会把它们合并成 1 条；测试只发这一场）"
+                )
+        except Exception:  # noqa: BLE001 提示算不出来也不能影响测试结果
+            merge_note = ""
+        res["message"] = f"送达 {sent}/{len(recipients)} 个会话{tail}{merge_note}"
         return res
 
     async def _run_manual_remind(self, params: dict | None = None) -> dict:
@@ -4094,8 +4131,27 @@ class ContestDailyPlugin(Star):
         res = await self._push_daily_to_subscribers(today, now, reason="定时")
         return res["sent"]
 
+    def _remind_merge_enabled(self) -> bool:
+        """同一轮要发的多场提醒是否合并成一条（1.9.7，**默认开**）。
+
+        合并只改变「一个群一次收到几条消息」，不改变提醒时机、不改变幂等口径，
+        也不会漏提醒；关掉就退回「一场一条」的老行为。
+        """
+        try:
+            return bool(self._cfg("remind_merge", True))
+        except Exception:  # noqa: BLE001 配置读坏了按默认（合并）走
+            return True
+
     async def _job_remind(self, now: float) -> int:
-        """提醒层：分钟级扫描。命中即推，靠 sent_log 保证幂等。"""
+        """提醒层：分钟级扫描。命中即推，靠 sent_log 保证幂等。
+
+        1.9.7：**同一轮要发给同一个群的多场比赛合并成一条**。口径就是「这一轮扫描
+        发现的、这个群还没提醒过的比赛」—— 它们本来就都落在提醒窗口内（还没开赛、
+        剩余时间 ≤ 提前量），撞点开赛时天然落在同一轮里。原来是一场一条，CF/牛客
+        整点撞车时一个群会连收好几条几乎一样的消息，等于自己刷自己的屏。
+
+        返回**实际发出的消息条数**（不是比赛场次）：合并后 3 场 × 2 个群 = 2 条。
+        """
         lead = int(self._cfg("remind_minutes", 15))
         if lead <= 0:
             return 0
@@ -4106,47 +4162,79 @@ class ContestDailyPlugin(Star):
         if not subs:
             return 0
 
-        sent = 0
-        skipped = 0
+        # ① 本轮进入提醒窗口的比赛：还没开始，且剩余时间已进入提醒区间
+        due: list[dict] = []
         for c in contests:
             start = c.get("startAt")
             if not start:
                 continue
-            remain = start - now
-            # 命中窗口：还没开始，且剩余时间已进入提醒区间
-            if not (0 < remain <= lead * 60):
+            if 0 < start - now <= lead * 60:
+                due.append(c)
+        if not due:
+            return 0
+
+        # ② 去重表只读一次：N 场 × M 个群逐场查 has_reminded 就是 N×M 次读文件
+        sent_map = await asyncio.to_thread(self.store.load_sent)
+        reminded = sent_map.get("reminded")
+        if not isinstance(reminded, dict):
+            reminded = {}
+        merge = self._remind_merge_enabled()
+        tpl = self._templates()
+
+        messages = 0   # 实际发出的消息条数
+        covered = 0    # 被这些消息覆盖到的比赛场次
+        skipped = 0    # 因推送始终失败而放弃的比赛场次
+        for umo in subs:
+            pending = [c for c in due if f"{c['id']}|{umo}" not in reminded]
+            if not pending:
+                # 这一批全都提醒过了：顺手清掉失败计数，别让表一直涨
+                for c in due:
+                    self._remind_fail_count.pop(f"{c['id']}|{umo}", None)
                 continue
-            for umo in subs:
-                key = f"{c['id']}|{umo}"
-                if self.store.has_reminded(c["id"], umo):
-                    self._remind_fail_count.pop(key, None)
-                    continue
+            # 合并（默认）：整批一条；关掉合并：一场一条（老行为）
+            groups = [pending] if merge else [[c] for c in pending]
+            for group in groups:
                 ok, kind = await self._push(
-                    umo, render.render_reminder(c, int(now), lead, tpl=self._templates())
+                    umo, render.render_reminder_group(group, int(now), lead, tpl=tpl)
                 )
                 if ok:
-                    self.store.mark_reminded(c["id"], umo, int(start))
-                    self._remind_fail_count.pop(key, None)
-                    sent += 1
+                    await asyncio.to_thread(
+                        self.store.mark_reminded_many,
+                        [(str(c["id"]), umo, int(c["startAt"])) for c in group],
+                    )
+                    for c in group:
+                        key = f"{c['id']}|{umo}"
+                        reminded[key] = int(c["startAt"])
+                        self._remind_fail_count.pop(key, None)
+                    messages += 1
+                    covered += len(group)
                     continue
                 # 失败记账：平台永久拒绝立刻放弃；临时故障容忍 REMIND_FAIL_MAX_TRIES
-                # 次后也放弃。否则每 30 秒一个 tick 会一直重试同一场
+                # 次后也放弃。否则每 30 秒一个 tick 会一直重试同一批
                 # （15 分钟窗口 = 最多 30 次 × 每场每群），日志被刷爆而成功率不会变高。
-                tries = self._remind_fail_count.get(key, 0) + 1
-                self._remind_fail_count[key] = tries
-                if kind == "perm" or tries >= REMIND_FAIL_MAX_TRIES:
-                    self.store.mark_reminded(c["id"], umo, int(start))
-                    self._remind_fail_count.pop(key, None)
-                    skipped += 1
-        if sent:
-            logger.info(f"[contest_daily] 赛前提醒已推送 {sent} 条")
+                # 合并消息失败时，group 里每一场各自记一次账 —— 下次重试只带还没
+                # 放弃的场次，已放弃的靠 mark_reminded 从 pending 里自然消失。
+                for c in group:
+                    key = f"{c['id']}|{umo}"
+                    tries = self._remind_fail_count.get(key, 0) + 1
+                    self._remind_fail_count[key] = tries
+                    if kind == "perm" or tries >= REMIND_FAIL_MAX_TRIES:
+                        await asyncio.to_thread(
+                            self.store.mark_reminded, str(c["id"]), umo, int(c["startAt"])
+                        )
+                        reminded[key] = int(c["startAt"])
+                        self._remind_fail_count.pop(key, None)
+                        skipped += 1
+        if messages:
+            extra = f"（合并了 {covered} 场比赛）" if covered > messages else ""
+            logger.info(f"[contest_daily] 赛前提醒已推送 {messages} 条{extra}")
         if skipped:
             logger.info(
-                f"[contest_daily] 有 {skipped} 条提醒因推送始终失败已跳过（同一条不再重试）"
+                f"[contest_daily] 有 {skipped} 场比赛的提醒因推送始终失败已跳过（不再重试）"
             )
         # 陈旧提醒记录的清理统一交给 _job_cleanup（默认每 30 分钟一次）。
         # 这里原来每 30 秒调一次 cleanup_sent，等于每 30 秒读写一遍 sent_log.json。
-        return sent
+        return messages
 
     # ---------------------------------------------------------------- 指令
 
