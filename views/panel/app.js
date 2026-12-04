@@ -820,10 +820,15 @@ function kwSplit(raw) {
     .filter(Boolean);
 }
 
-/** `{归一化词: [行下标…]}`，只返回重复的 */
+/** `{归一化词: [行下标…]}`，只返回重复的。
+ *
+ * 只统计**启用**的行（1.9.9）：关掉的行不参与匹配，它和别的行撞词不会造成
+ * 「不知道该回哪句」，标红只会让人白紧张。
+ */
 function kwDupMap(rows) {
   const seen = {};
   (rows || []).forEach((row, i) => {
+    if (row && row.enabled === false) return;
     kwSplit(row.keywords).forEach((kw) => {
       const k = kwNorm(kw);
       if (!k) return;
@@ -839,7 +844,12 @@ function kwDupMap(rows) {
 
 function kwKey(rows) {
   return JSON.stringify(
-    (rows || []).map((r) => [kwNorm(r.keywords), String(r.reply || ""), r.mode === "all" ? "all" : "any"])
+    (rows || []).map((r) => [
+      kwNorm(r.keywords),
+      String(r.reply || ""),
+      r.mode === "all" ? "all" : "any",
+      r.enabled === false ? 0 : 1,
+    ])
   );
 }
 
@@ -859,6 +869,25 @@ let kwNodes = [];
 function kwRowNode(row, i, dupMap) {
   const wrap = el("div", "kw-row");
   wrap.dataset.i = String(i);
+  if (row.enabled === false) wrap.classList.add("kw-off");
+
+  // 行开关（1.9.9）：关掉 = 这一行不参与回复，但**不删数据** ——
+  // 用户原话「这样比删除更方便」。点一下即时保存，不跟「保存」按钮绑在一起：
+  // 关掉一行是「立刻别再回这句」，中间留一段没保存的空窗没意义。
+  const toggle = el("label", "kw-toggle");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.className = "kw-switch";
+  box.checked = row.enabled !== false;
+  box.title = box.checked
+    ? "这一行正在生效，点一下暂时关掉（不会删掉内容）"
+    : "这一行已禁用，点一下重新启用";
+  box.addEventListener("change", () => {
+    setKeywordRowEnabled(i, box.checked);
+  });
+  toggle.appendChild(box);
+  wrap.appendChild(toggle);
+
   wrap.appendChild(el("span", "nidx", String(i + 1)));
 
   // 逻辑关系：与 = 所有词都出现才回；或 = 任一出现就回（默认，兼容老配置）
@@ -916,28 +945,50 @@ function kwRowNode(row, i, dupMap) {
   });
   wrap.appendChild(del);
 
-  kwNodes[i] = { input: kws, tag };
+  kwNodes[i] = { input: kws, tag, wrap };
   return wrap;
+}
+
+/** 开/关一行（1.9.9）。改草稿 → 立刻重渲染 → **立即保存**。
+ *
+ * 为什么不跟「保存」按钮走：关掉一行是「马上别再回这句」的动作。
+ * 让人再点一次保存，中间那段时间群里照样会收到不该发的回复 ——
+ * 用户要的是「比删除方便」，不是「比删除多一步」。
+ */
+function setKeywordRowEnabled(i, on) {
+  const row = state.kwDraft[i];
+  if (!row) return;
+  row.enabled = !!on;
+  renderKeywords();
+  const name = String(row.keywords || "").trim() || `第 ${i + 1} 行`;
+  doKeywordSave(
+    on ? `已启用「${name}」，现在会参与回复` : `已禁用「${name}」，这一行不会再自动回复`
+  );
 }
 
 /** 重算所有行的徽章与标红（不重建 DOM，所以输入框焦点与光标位置都不会丢） */
 function refreshKeywordRows() {
   kwNodes = kwNodes || [];
   kwNodes.forEach((node, i) => {
-    if (node) refreshKeywordRow(i, node.input, node.tag);
+    if (node) refreshKeywordRow(i, node.input, node.tag, node.wrap);
   });
   updateKwHint();
 }
 
-/** 单行徽章：重复 > 缺项 > 正常（重复最要紧，先说它） */
-function refreshKeywordRow(i, input, tag) {
+/** 单行徽章：禁用 > 重复 > 缺项 > 正常 */
+function refreshKeywordRow(i, input, tag, wrap) {
   const row = state.kwDraft[i] || {};
   const words = kwSplit(row.keywords);
   const dupMap = kwDupMap(state.kwDraft);
   const dups = words.filter((k) => dupMap[kwNorm(k)]);
-  if (input) input.classList.toggle("dup", dups.length > 0);
+  const off = row.enabled === false;
+  if (input) input.classList.toggle("dup", dups.length > 0 && !off);
+  if (wrap) wrap.classList.toggle("kw-off", off);
   if (!tag) return;
-  if (dups.length) {
+  if (off) {
+    tag.className = "tag skipped";
+    tag.textContent = "已禁用";
+  } else if (dups.length) {
     tag.className = "tag denied";
     tag.textContent = "重复：" + dups.join("、");
   } else if (!words.length) {
@@ -956,9 +1007,11 @@ function updateKwHint() {
   if (!els.kwHint) return;
   const draft = state.kwDraft || [];
   const nDup = Object.keys(kwDupMap(draft)).length;
-  els.kwHint.textContent = draft.length
-    ? `共 ${draft.length} 行${nDup ? ` · ${nDup} 个词重复` : ""}`
-    : "暂无";
+  const nOff = draft.filter((r) => r && r.enabled === false).length;
+  const bits = [`共 ${draft.length} 行`];
+  if (nOff) bits.push(`禁用 ${nOff}`);
+  if (nDup) bits.push(`${nDup} 个词重复`);
+  els.kwHint.textContent = draft.length ? bits.join(" · ") : "暂无";
 }
 
 function renderKeywords() {
@@ -1379,8 +1432,12 @@ function renderKwStatus() {
   const n = (kw.items || []).length;
   const probs = kw.problems || [];
   const msgs = [];
+  const off = (kw.items || []).filter((it) => it && it.enabled === false).length;
   if (kw.paused && n) {
     msgs.push(`⛔ 已暂停：下面 ${n} 行都不会生效。打开上面的开关即可恢复。`);
+  } else if (n && off === n) {
+    // 全被关掉和「表是空的」不一样：这里要点名，否则用户会去检查关键词是不是写错了
+    msgs.push(`⏸ 全部 ${n} 行都关着 —— 群里说话不会有任何回复。打开要用的那几行即可。`);
   }
   probs.slice(0, 3).forEach((p) => {
     msgs.push(`⚠️ 第 ${p.row} 行${p.why} —— 这一行不会生效。`);
@@ -1411,9 +1468,14 @@ function applyKeywords(data, onlyHeader) {
       keywords: String((it && it.keywords) || ""),
       reply: String((it && it.reply) || ""),
       mode: it && it.mode === "all" ? "all" : "any",
+      // 行开关（1.9.9）：老服务端没有这个字段时按「启用」显示，别把整表画成灰的
+      enabled: !it || it.enabled !== false,
+      no: Number((it && it.no) || 0) || 0,
       duplicated: (it && it.duplicated) || [],
       incomplete: !!(it && it.incomplete),
     })),
+    enabledRows: Number(data.enabledRows || data.rows || 0),
+    disabledRows: Number(data.disabledRows || 0),
     maxRows: data.maxRows || 50,
     maxKeywords: data.maxKeywords || 10,
     maxKeywordLen: data.maxKeywordLen || 30,
@@ -1433,6 +1495,8 @@ function applyKeywords(data, onlyHeader) {
     keywords: it.keywords,
     reply: it.reply,
     mode: it.mode,
+    enabled: it.enabled !== false,
+    no: it.no,
   }));
   renderKeywords();
 }
@@ -1444,7 +1508,7 @@ function addKeywordRow() {
     return;
   }
   clearBannerIn(els.kwBanner);
-  state.kwDraft.push({ keywords: "", reply: "", mode: "any" });
+  state.kwDraft.push({ keywords: "", reply: "", mode: "any", enabled: true });
   renderKeywords();
   const boxes = els.keywords.querySelectorAll ? els.keywords.querySelectorAll("input.kw-keywords") : [];
   const last = boxes[boxes.length - 1];
@@ -1456,12 +1520,20 @@ function reloadKeywords() {
     keywords: it.keywords,
     reply: it.reply,
     mode: it.mode,
+    enabled: it.enabled !== false,
+    no: it.no,
   }));
   clearBannerIn(els.kwBanner);
   renderKeywords();
 }
 
-async function doKeywordSave() {
+/** 保存整张表。`successMsg` 给单行开关用 —— 它要说的不是「已保存 N 行」。
+ *
+ * ⚠️ 这个函数同时是「保存」按钮的 click 监听器，第一个参数会是 MouseEvent：
+ * 只有**字符串**才当提示语用，否则一律用服务端返回的 message。
+ */
+async function doKeywordSave(successMsg) {
+  const okText = typeof successMsg === "string" ? successMsg : "";
   const btn = els.btnKwSave;
   const old = btn.textContent;
   const dupMap = kwDupMap(state.kwDraft);
@@ -1484,13 +1556,15 @@ async function doKeywordSave() {
       keywords: r.keywords || "",
       reply: r.reply || "",
       mode: r.mode === "all" ? "all" : "any",
+      // 行开关必须跟着整表一起提交，否则改一次文字就把关掉的行全放出来了
+      enabled: r.enabled !== false,
     }));
     const data = unwrap(await bridge.apiPost("keyword", { action: "save", items }));
     if (data && data.keywords) applyKeywords(data.keywords);
     if (!data || data.ok === false) {
       bannerIn(els.kwBanner, "err", (data && data.message) || "保存没有完成");
     } else {
-      bannerIn(els.kwBanner, "ok", data.message || "已保存");
+      bannerIn(els.kwBanner, "ok", okText || data.message || "已保存");
     }
   } catch (e) {
     bannerIn(els.kwBanner, "err", "保存失败：" + errText(e));
@@ -1533,10 +1607,15 @@ async function doKeywordTest() {
     }
     const m = data.match;
     if (!m) {
-      els.kwTestOut.textContent = "不会命中任何一行 —— 这句话在群里说，机器人不会回。";
+      // 服务端会说清「本来会命中第 N 行，但那一行被禁用了」——比「不会命中」有用得多
+      const msg = String(data.message || "");
+      els.kwTestOut.textContent = msg && msg !== "这段文字不会命中任何一行"
+        ? msg
+        : "不会命中任何一行 —— 这句话在群里说，机器人不会回。";
     } else {
+      const no = m.no || m.index + 1;
       els.kwTestOut.textContent =
-        `命中第 ${m.index + 1} 行【${m.keywords}】\n\n实际会回复：\n${m.reply}`;
+        `命中第 ${no} 行【${m.keywords}】\n\n实际会回复：\n${m.reply}`;
     }
   } catch (e) {
     bannerIn(els.kwBanner, "err", "试不了：" + errText(e));

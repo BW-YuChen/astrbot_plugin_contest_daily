@@ -395,6 +395,23 @@
       /* 重复的关键词当场标红：不用等服务端拒绝才知道 */
       input.kw-keywords.dup { border-color: var(--bad-fg); outline: 1px solid var(--bad-fg); }
 
+      /* 行开关（1.9.9）：关掉的行整行压暗，一眼看出「这行现在不参与回复」。
+         开关本身仍然可点、可读 —— 否则用户会以为它坏了。 */
+      .kw-row.kw-off { opacity: 0.55; }
+      .kw-row.kw-off input.kw-keywords,
+      .kw-row.kw-off input.kw-reply { text-decoration: line-through; }
+      .kw-row.kw-off:hover { opacity: 0.75; }
+
+      .kw-toggle {
+        display: inline-flex;
+        align-items: center;
+        flex: none;
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .kw-toggle input { width: 15px; height: 15px; cursor: pointer; margin: 0; }
+
       .switch {
         display: inline-flex;
         align-items: center;
@@ -565,8 +582,11 @@
         一行 = 若干<b>关键词</b> + 一个回答（它们共用一个回答）；同一个关键词不能出现在两行。<br />
         逻辑关系：<b>或</b>（默认）= 任一个出现就回；<b>与</b> = 所有词<b>都</b>出现才回
         （如「新生赛 <b>与</b> 地点 → 在 101 教室」）。回答支持 emoji 😀🎉，原样发出。<br />
+        每行最左边的<b>开关</b>决定这一行参不参与回复：关掉 = 暂时不回，随时能再打开，
+        比删掉省事（<b>点开关即时生效</b>，文字改动才要点保存）。<br />
         ⚠️ 前提：机器人要能收到群里的<b>普通消息</b>（QQ 官方需在开放平台申请「群聊消息」权限）。<br />
-        群里也能改：<code>/关键词 加 词 = 回答</code>；不清楚为什么不回就发 <code>/关键词 诊断</code>。
+        群里也能改：<code>/关键词 加 词 = 回答</code>、<code>/关键词 关 词</code>；
+        不清楚为什么不回就发 <code>/关键词 诊断</code>。
       </div>
       <div class="toolbar">
         <label class="switch"><input type="checkbox" id="kw-enabled" /> 开启关键词回复</label>

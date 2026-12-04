@@ -1160,12 +1160,48 @@ class ContestDailyPlugin(Star):
             return True
 
     def _keyword_rows(self) -> list:
-        """运行用的行（已清洗、缺回答的坏行已丢）。任何异常都退回空表，绝不让监听器崩。"""
+        """运行用的行（已清洗、缺回答的坏行已丢、**被禁用的行已跳过**）。
+
+        禁用的行在这里就消失，所以规则匹配、语义兜底、命中复核三条路都看不到它 ——
+        关掉就是真的关掉，连一次模型调用都不会为它发生（1.9.9）。
+        编辑要连禁用的行一起看，用 `_keyword_all_rows()`。
+        """
         try:
             return keyword_lib.parse(self._cfg("keyword_replies", []))
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[contest_daily] 读关键词表失败（按空表处理）: {type(e).__name__}: {e}")
             return []
+
+    def _keyword_all_rows(self) -> list:
+        """整张表（含被禁用的行）。只给**编辑/诊断**用，绝不喂给匹配逻辑。
+
+        每行带 `enabled` 与 `no`（整表行号）—— 面板、指令、诊断都靠 `no`
+        说出「第几行」，不能拿过滤后的下标充数：关掉两行之后，
+        「命中第 3 行」就会指到用户看到的第 5 行上去。
+        """
+        try:
+            return keyword_lib.parse(self._cfg("keyword_replies", []), include_disabled=True)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[contest_daily] 读关键词表失败（按空表处理）: {type(e).__name__}: {e}")
+            return []
+
+    @staticmethod
+    def _row_no(row, idx=None) -> int:
+        """这一行在**整张表**里的行号（1 起），说给人听的那种。
+
+        优先用行里带的 `no`（`keywords.parse` 写的）；老数据 / 手工构造的行没有它，
+        才退回列表下标 —— 有 `no` 的时候，即使前面几行被禁用，报出来的行号也是对的。
+        """
+        try:
+            n = int((row or {}).get("no") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            return n
+        try:
+            return int(idx) + 1
+        except (TypeError, ValueError):
+            return 0
 
     # ---------------------------------------------------------------- 语义层（1.9.3 / 1.9.6）
     #
@@ -1325,6 +1361,9 @@ class ContestDailyPlugin(Star):
                 "umo": str(umo or "")[:80],
                 "rows": int(res.get("rows") or 0),
                 "index": res.get("index"),
+                # 整表行号（1.9.9）：记录里带着它，「/关键词 记录」才能在
+                # 有行被禁用的情况下仍然报对行号
+                "no": res.get("no"),
                 "ms": int(res.get("ms") or 0),
                 "error": bool(res.get("error")),
                 "reason": str(res.get("reason") or "")[:80],
@@ -1389,8 +1428,10 @@ class ContestDailyPlugin(Star):
                 return None
             st["llmHits"] += 1
             st["llmSkip"] = ""
-            st["llmLast"] = f"命中第 {int(cidx) + 1} 行（缓存，{cached.get('ms', 0)} ms）"
-            logger.info(f"[contest_daily] 语义兜底命中第 {int(cidx) + 1} 行（缓存）：{umo}")
+            st["llmLast"] = f"命中第 {self._row_no(rows[int(cidx)], cidx)} 行（缓存，{cached.get('ms', 0)} ms）"
+            logger.info(
+                f"[contest_daily] 语义兜底命中第 {self._row_no(rows[int(cidx)], cidx)} 行（缓存）：{umo}"
+            )
             return int(cidx), rows[int(cidx)]
 
         gap = self._kw_llm_gap()
@@ -1437,6 +1478,13 @@ class ContestDailyPlugin(Star):
             return None
 
         st["llmCalls"] += 1
+        # 记录里带上整表行号（1.9.9）：有行被禁用时，下标不再等于用户看到的行号
+        try:
+            if res.get("index") is not None:
+                _i = int(res["index"])
+                res["no"] = self._row_no(res.get("row") or rows[_i], _i)
+        except (TypeError, ValueError, IndexError):
+            pass
         self._kw_log(text, "group", res, umo)
         self._kw_cache_put(ckey, res)
         idx = res.get("index")
@@ -1454,10 +1502,11 @@ class ContestDailyPlugin(Star):
             return None
         st["llmHits"] += 1
         st["llmSkip"] = ""
-        st["llmLast"] = f"命中第 {int(idx) + 1} 行（{res.get('ms', 0)} ms）"
         row = res.get("row") or rows[int(idx)]
+        no = self._row_no(row, idx)
+        st["llmLast"] = f"命中第 {no} 行（{res.get('ms', 0)} ms）"
         logger.info(
-            f"[contest_daily] 语义兜底命中第 {int(idx) + 1} 行「{row.get('keywords')}」"
+            f"[contest_daily] 语义兜底命中第 {no} 行「{row.get('keywords')}」"
             f"（{res.get('ms', 0)} ms，模型回了 {res.get('answer') or '?'}）：{umo}"
         )
         return int(idx), row
@@ -1468,7 +1517,9 @@ class ContestDailyPlugin(Star):
         keep = (res or {}).get("keep")
         kws = str((row or {}).get("keywords") or "")
         idx = (res or {}).get("index")
-        where = f"第 {int(idx) + 1} 行「{kws}」" if idx is not None else f"「{kws}」"
+        where = (
+            f"第 {self._row_no(row, idx)} 行「{kws}」" if idx is not None else f"「{kws}」"
+        )
         tail = f"{ms} ms" + ("，缓存" if cache else "")
 
         if keep is True:
@@ -1563,6 +1614,7 @@ class ContestDailyPlugin(Star):
                 "review",
                 {
                     "index": int(index),
+                    "no": self._row_no(row, index),
                     "rows": 1,
                     "ms": hard_timeout * 1000,
                     "error": True,
@@ -1581,6 +1633,7 @@ class ContestDailyPlugin(Star):
         st["llmCalls"] += 1
         res = dict(res or {})
         res["index"] = int(index)   # 记录里要能看出复核的是哪一行
+        res["no"] = self._row_no(row, index)   # 整表行号（前面可能有被禁用的行）
         res["rows"] = 1
         self._kw_log(text, "review", res, umo)
         self._kw_cache_put(ckey, res)
@@ -1645,6 +1698,7 @@ class ContestDailyPlugin(Star):
         except Exception:  # noqa: BLE001
             items, info = [], {"problems": [], "usable": [], "total": 0}
         rows = self._keyword_rows()
+        off = list(info.get("disabled") or [])
         return {
             "enabled": self._keyword_enabled(),
             "paused": self._keyword_paused(),
@@ -1660,6 +1714,11 @@ class ContestDailyPlugin(Star):
             "llmLog": self._kw_log_summary(),
             "items": items,
             "rows": len(rows),
+            # 行开关（1.9.9）：面板要能说「3 行启用 / 2 行已禁用」，
+            # 而不是让用户对着一行行数字猜哪几行是关着的
+            "enabledRows": len(rows),
+            "disabledRows": len(off),
+            "disabled": off,
             "problems": [{"row": i, "why": why} for i, why in info.get("problems") or []],
             "maxRows": keyword_lib.MAX_ROWS,
             "maxKeywords": keyword_lib.MAX_KEYWORDS,
@@ -2385,7 +2444,8 @@ class ContestDailyPlugin(Star):
 
         ## 触发条件（宁可少回，也不乱回）
 
-        ① 没被暂停（`keyword_reply_paused`，默认 false = 正常回复），且表里至少有一行**可用**（有词有回答）；
+        ① 没被暂停（`keyword_reply_paused`，默认 false = 正常回复），且表里至少有一行**可用**
+           （有词有回答、而且**没被禁用** —— 每行一个开关，见 1.9.9）；
         ② **只认群消息** —— 用户要的是「群内出现关键词时回复」，私聊一律不参与；
         ③ 不是指令：带唤醒前缀（默认 `/`）的消息直接跳过，否则 `/日报` 可能顺手触发一堆词；
            已经被前面处理器发过言 / 停掉的也跳过；
@@ -2422,12 +2482,23 @@ class ContestDailyPlugin(Star):
                 return
             rows = self._keyword_rows()
             if not rows:
-                st["lastSkip"] = "表里没有一行同时有「关键词 + 回答」"
-                self._kw_note(
-                    "empty",
-                    "[contest_daily] 关键词表里没有可用的一行（每行必须同时有关键词和回答），"
-                    "收到消息也不会回。发 /关键词 诊断 可看到具体哪一行缺什么",
-                )
+                # 表里可能「有行但全被关掉了」——那和「表是空的」是两回事，
+                # 必须分开说，否则用户会去检查自己明明填好的关键词（1.9.9）。
+                off = len(self._keyword_all_rows())
+                if off:
+                    st["lastSkip"] = f"表里 {off} 行全部被禁用"
+                    self._kw_note(
+                        "all_disabled",
+                        f"[contest_daily] 关键词表里 {off} 行全部处于**禁用**状态，"
+                        "收到消息也不会回。面板 ⑦ 区把要用的行打开，或发 /关键词 开 词",
+                    )
+                else:
+                    st["lastSkip"] = "表里没有一行同时有「关键词 + 回答」"
+                    self._kw_note(
+                        "empty",
+                        "[contest_daily] 关键词表里没有可用的一行（每行必须同时有关键词和回答），"
+                        "收到消息也不会回。发 /关键词 诊断 可看到具体哪一行缺什么",
+                    )
                 return
             if event.is_stopped() or getattr(event, "_has_send_oper", False):
                 st["lastSkip"] = "事件已被前序处理器处理"
@@ -2465,7 +2536,19 @@ class ContestDailyPlugin(Star):
                 via = "语义兜底"
                 if not hit:
                     why = "没有命中任何一行"
-                    if self._keyword_llm_enabled():
+                    # 被用户关掉的那几行如果本来会命中，直接点名（「为什么没回」最常见的答案）
+                    try:
+                        ghost = keyword_lib.match_disabled(
+                            text, self._keyword_all_rows(), gate=self._keyword_word_gate()
+                        )
+                    except Exception:  # noqa: BLE001 解释性信息，失败就算了
+                        ghost = None
+                    if ghost:
+                        why = (
+                            f"没有命中任何启用的行（第 {self._row_no(ghost[1], ghost[0])} 行"
+                            f"【{ghost[1].get('keywords')}】本来会命中，但它被禁用了）"
+                        )
+                    elif self._keyword_llm_enabled():
                         why += f"（语义兜底：{st.get('llmSkip') or '未命中'}）"
                     st["lastSkip"] = why
                     logger.debug(
@@ -2502,7 +2585,7 @@ class ContestDailyPlugin(Star):
                 self._kw_last_hit = {k: v for k, v in self._kw_last_hit.items() if v >= cutoff}
 
             st["hit"] += 1
-            st["lastHit"] = kws if via == "规则" else f"{kws}（{via}）"
+            st["lastHit"] = f"第 {self._row_no(row, index)} 行「{kws}」" + ("" if via == "规则" else f"（{via}）")
             st["lastSkip"] = ""
             tag = f"{umo}|{kws}"
             if tag in self._kw_seen:
@@ -2510,7 +2593,8 @@ class ContestDailyPlugin(Star):
             else:
                 self._kw_seen.add(tag)
                 logger.info(
-                    f"[contest_daily] 关键词命中「{kws}」（{via}，表格第 {index + 1} 行）→ 已回复：{umo}"
+                    f"[contest_daily] 关键词命中「{kws}」（{via}，表格第 {self._row_no(row, index)} 行）"
+                    f" → 已回复：{umo}"
                 )
 
             yield event.plain_result(str(row.get("reply") or ""))
@@ -2628,6 +2712,7 @@ class ContestDailyPlugin(Star):
             usable = len(info.get("usable") or [])
             total = int(info.get("total") or 0)
             probs = info.get("problems") or []
+            off = list(info.get("disabled") or [])
 
             if self._keyword_paused():
                 if total:
@@ -2640,13 +2725,22 @@ class ContestDailyPlugin(Star):
                 return
 
             if not usable:
-                logger.warning(
-                    "[contest_daily] 关键词回复已开启，但表里没有一行可用"
-                    f"（共 {total} 行，必须同时有关键词和回答）。发 /关键词 诊断 看具体缺什么"
-                )
+                if off:
+                    # 「有行但全被关掉」和「表是空的」是两回事，日志里必须分开（1.9.9）
+                    logger.warning(
+                        f"[contest_daily] 关键词回复已开启，但 {len(off)} 行**全部被禁用**"
+                        f"（第 {'、'.join(str(i) for i in off[:8])} 行），收到消息也不会回。"
+                        "面板 ⑦ 区打开要用的行，或发 /关键词 开 词"
+                    )
+                else:
+                    logger.warning(
+                        "[contest_daily] 关键词回复已开启，但表里没有一行可用"
+                        f"（共 {total} 行，必须同时有关键词和回答）。发 /关键词 诊断 看具体缺什么"
+                    )
             else:
                 logger.info(
                     f"[contest_daily] 关键词回复已开启：{usable}/{total} 行生效"
+                    + (f"，{len(off)} 行被禁用" if off else "")
                     + (f"，{len(probs)} 行不完整已跳过" if probs else "")
                 )
             if probs:
@@ -3660,10 +3754,24 @@ class ContestDailyPlugin(Star):
             except Exception as e:  # noqa: BLE001
                 return _jresp({"ok": False, "message": f"匹配失败：{type(e).__name__}: {e}", "keywords": panel})
             if not hit:
+                # 关掉的行如果本来会命中，要说出来 —— 否则用户会以为是词写错了（1.9.9）
+                ghost = None
+                try:
+                    ghost = keyword_lib.match_disabled(
+                        text, self._keyword_all_rows(), gate=self._keyword_word_gate()
+                    )
+                except Exception:  # noqa: BLE001
+                    ghost = None
+                msg = "这段文字不会命中任何一行" if text.strip() else "先输入一段文字"
+                if ghost:
+                    msg = (
+                        f"不会命中启用的行，但第 {self._row_no(ghost[1], ghost[0])} 行"
+                        f"【{ghost[1].get('keywords')}】本来会命中 —— 这一行现在被禁用了"
+                    )
                 return _jresp(
                     {
                         "ok": True,
-                        "message": "这段文字不会命中任何一行" if text.strip() else "先输入一段文字",
+                        "message": msg,
                         "match": None,
                         "keywords": panel,
                     }
@@ -3672,15 +3780,71 @@ class ContestDailyPlugin(Star):
             return _jresp(
                 {
                     "ok": True,
-                    "message": f"命中第 {idx + 1} 行",
+                    "message": f"命中第 {self._row_no(row, idx)} 行",
                     "match": {
                         "index": idx,
+                        "no": self._row_no(row, idx),
                         "keywords": row.get("keywords") or "",
                         "reply": row.get("reply") or "",
                     },
                     "keywords": panel,
                 }
             )
+
+        # ---- 行开关（1.9.9）----
+        # 用户 2026-12-02：「为关键词回复的每一条写一个开关，表示启用或禁用该项
+        # 这样比删除更方便。」所以这个动作**只改一个字段**，不整表重写、不顺手清理，
+        # 而且**即时落盘** —— 关掉一行是「立刻别再回这句」，如果还要再点一次保存，
+        # 中间那段空窗里群里照样会收到不该发的回复。
+        if action in ("row", "row_toggle", "行开关"):
+            try:
+                index = int(params.get("index"))
+            except (TypeError, ValueError):
+                return _jresp(
+                    {"ok": False, "message": "行号不对（面板可能已经刷新过，重开一次再点）", "keywords": panel}
+                )
+            raw = params.get("enabled")
+            if isinstance(raw, bool):
+                want = raw
+            else:
+                want = str(raw).strip().lower() in ("1", "true", "on", "yes", "开", "开启", "启用")
+            try:
+                new_items, err, row = keyword_lib.set_enabled(
+                    self._cfg("keyword_replies", []), index, want
+                )
+            except Exception as e:  # noqa: BLE001
+                return _jresp(
+                    {"ok": False, "message": f"切换失败：{type(e).__name__}: {e}", "keywords": panel}
+                )
+            if err:
+                return _jresp({"ok": False, "message": err, "keywords": self._panel_keywords()})
+            # 面板可能停在旧数据上：它带来的关键词与这一行对不上，就宁可不改 ——
+            # 「关错了一行」比「没关成」难查得多。
+            echo = params.get("keywords")
+            if isinstance(echo, str) and echo.strip():
+                if keyword_lib.normalize(echo) != keyword_lib.normalize((row or {}).get("keywords")):
+                    return _jresp(
+                        {
+                            "ok": False,
+                            "message": "这一行和面板上的对不上（可能刚被改过）—— 点「撤销修改」刷新后再点",
+                            "keywords": self._panel_keywords(),
+                        }
+                    )
+            why = await asyncio.to_thread(self._save_keyword_rows, new_items)
+            panel = self._panel_keywords()
+            if why:
+                return _jresp({"ok": False, "message": why, "keywords": panel})
+            no = int((row or {}).get("no") or index + 1)
+            kws = str((row or {}).get("keywords") or "")
+            logger.info(
+                f"[contest_daily] 面板{'启用' if want else '禁用'}关键词第 {no} 行「{kws}」"
+            )
+            msg = (
+                f"已启用第 {no} 行【{kws}】—— 立刻参与回复"
+                if want
+                else f"已禁用第 {no} 行【{kws}】—— 这一行不会再自动回复，随时可以再打开"
+            )
+            return _jresp({"ok": True, "message": msg, "row": row, "keywords": panel})
 
         if action in ("toggle", "开关"):
             raw = params.get("enabled")
@@ -3900,6 +4064,7 @@ class ContestDailyPlugin(Star):
                 if hit:
                     local = {
                         "index": int(hit[0]),
+                        "no": self._row_no(hit[1], hit[0]),
                         "keywords": str((hit[1] or {}).get("keywords") or ""),
                         "reply": str((hit[1] or {}).get("reply") or ""),
                     }
@@ -3926,13 +4091,14 @@ class ContestDailyPlugin(Star):
                     review_on = raw if isinstance(raw, bool) else str(raw).strip().lower() in (
                         "1", "true", "on", "yes", "开", "开启"
                     )
-                n = local["index"] + 1
+                n = int(local.get("no") or local["index"] + 1)
                 head = f"本地规则命中第 {n} 行【{local['keywords']}】"
                 base_out = {
                     "ok": True,
                     "llm": self._keyword_llm_state(),
                     "result": {
                         "index": local["index"],
+                        "no": local.get("no"),
                         "keywords": local["keywords"],
                         "reply": local["reply"],
                         "answer": "",
@@ -3959,6 +4125,7 @@ class ContestDailyPlugin(Star):
                     return _jresp(base_out)
                 rres = dict(rres or {})
                 rres["index"] = local["index"]
+                rres["no"] = local.get("no")
                 rres["rows"] = 1
                 self._kw_log(text, "test_review", rres)
                 keep = rres.get("keep")
@@ -4013,11 +4180,17 @@ class ContestDailyPlugin(Star):
                 )
             self._kw_log(text, "test", res)
             idx = res.get("index")
+            if idx is not None:
+                try:
+                    res["no"] = self._row_no(res.get("row") or rows[int(idx)], idx)
+                except (TypeError, ValueError, IndexError):
+                    pass
             out = {
                 "ok": True,
                 "llm": self._keyword_llm_state(),
                 "result": {
                     "index": idx,
+                    "no": res.get("no"),
                     "keywords": (res.get("row") or {}).get("keywords") or "",
                     "reply": (res.get("row") or {}).get("reply") or "",
                     "answer": res.get("answer") or "",
@@ -4040,7 +4213,8 @@ class ContestDailyPlugin(Star):
                 out["message"] = f"模型判定：不相关（{res.get('ms', 0)} ms）"
                 return _jresp(out)
             out["message"] = (
-                f"模型判定：命中第 {int(idx) + 1} 行【{(res.get('row') or {}).get('keywords')}】"
+                f"模型判定：命中第 {int(res.get('no') or (int(idx) + 1))} 行"
+                f"【{(res.get('row') or {}).get('keywords')}】"
                 f"（{res.get('ms', 0)} ms，模型回了 {res.get('answer') or '?'}）"
             )
             return _jresp(out)
@@ -4049,7 +4223,7 @@ class ContestDailyPlugin(Star):
             return _jresp(
                 {
                     "ok": False,
-                    "message": f"不认识的动作：{action or '(空)'}（支持 save / toggle / gate / llm_save / llm_test / llm_models / test）",
+                    "message": f"不认识的动作：{action or '(空)'}（支持 save / row / toggle / gate / llm_save / llm_test / llm_models / test）",
                     "keywords": panel,
                 }
             )
@@ -4888,9 +5062,11 @@ class ContestDailyPlugin(Star):
           /关键词 加 牛客,nowcoder = 牛客比赛都在 ac.nowcoder.com 哦
           /关键词 改 牛客 = 新的回答         改「有这个词的那一行」的回答
           /关键词 删 牛客                   删掉含这个词的整行（多个词用空格隔开）
+          /关键词 关 牛客                   只关掉这一行（不删，随时开回来）
+          /关键词 开 牛客                   重新打开这一行
           /关键词 查 now                    按关键词查
           /关键词 试 今天牛客有比赛吗        看这句话会命中哪一行（不真的发）
-          /关键词 开 | /关键词 关            总开关
+          /关键词 开 | /关键词 关            总开关（后面不带词时）
           /关键词 清空 确认                  清空整张表（要带「确认」二字）
           /关键词 帮助                      看这段说明
 
@@ -4904,14 +5080,42 @@ class ContestDailyPlugin(Star):
 
         raw = _greedy(arg).strip()
         rows = self._keyword_rows()
+        # 指令要能看见**被禁用**的行：否则「关掉的行」就再也打不开了（1.9.9）
         items = [
             {
                 "keywords": r.get("keywords") or "",
                 "reply": r.get("reply") or "",
                 "mode": r.get("mode") or "any",
+                "enabled": keyword_lib.is_enabled(r.get("enabled")),
             }
-            for r in rows
+            for r in self._keyword_all_rows()
         ]
+
+        async def _switch_rows(needle: str, want: bool) -> str:
+            """按关键词开/关一行（1.9.9）。只改一个字段，其它行原样保留。"""
+            try:
+                new_items, err, row = await asyncio.to_thread(
+                    keyword_lib.set_enabled, self._cfg("keyword_replies", []), needle, want
+                )
+            except Exception as e:  # noqa: BLE001
+                return f"❌ 切换失败：{type(e).__name__}: {e}"
+            if err:
+                return f"❌ {err}"
+            why = await asyncio.to_thread(self._save_keyword_rows, new_items)
+            if why:
+                return f"❌ {why}"
+            no = int((row or {}).get("no") or 0)
+            kws = str((row or {}).get("keywords") or "")
+            logger.info(
+                f"[contest_daily] 指令{'启用' if want else '禁用'}关键词第 {no} 行「{kws}」：{_safe_sid(event)}"
+            )
+            if want:
+                return f"✅ 已启用第 {no} 行【{kws}】—— 立刻参与回复"
+            first = (keyword_lib.split_keywords(kws) or [kws])[0]
+            return (
+                f"✅ 已禁用第 {no} 行【{kws}】—— 这一行不会再自动回复\n"
+                f"   要再打开：/关键词 开 {first}"
+            )
 
         def _state() -> str:
             return "✅ 已开启" if self._keyword_enabled() else "⛔ 已暂停（/关键词 开 恢复）"
@@ -4960,18 +5164,23 @@ class ContestDailyPlugin(Star):
                 lines.append("（表里还是空的）")
             for i, it in enumerate(items, 1):
                 _m = "与" if keyword_lib.norm_mode(it.get("mode")) == keyword_lib.MODE_ALL else "或"
-                lines.append(f"{i}. 【{_m}】{it['keywords']}")
+                _off = "" if keyword_lib.is_enabled(it.get("enabled")) else "　🔕 已禁用"
+                lines.append(f"{i}. 【{_m}】{it['keywords']}{_off}")
                 reply_lines = str(it["reply"]).split("\n")
                 lines.append(f"    → {_brief(reply_lines[0], 60)}")
                 if len(reply_lines) > 1:
                     lines.append(f"    （共 {len(reply_lines)} 行）")
+            n_on = sum(1 for it in items if keyword_lib.is_enabled(it.get("enabled")))
+            n_off = len(items) - n_on
             lines += [
                 "",
-                f"共 {len(items)} 行 / {sum(len(keyword_lib.split_keywords(i['keywords'])) for i in items)} 个关键词"
+                f"共 {len(items)} 行（启用 {n_on}" + (f" / 禁用 {n_off}" if n_off else "") + "）"
+                f" / {sum(len(keyword_lib.split_keywords(i['keywords'])) for i in items)} 个关键词"
                 f"；冷却 {self._keyword_cooldown()} 秒",
                 f"语义兜底（大模型）：{_llm_brief()}",
                 "加：/关键词 加 词1,词2 = 回答",
                 "改：/关键词 改 词 = 新回答　删：/关键词 删 词",
+                "开关：/关键词 关 词（这一行不再回）　开 词（恢复）",
                 "诊断：/关键词 诊断　记录：/关键词 记录",
             ]
             return "\n".join(lines)
@@ -4991,17 +5200,28 @@ class ContestDailyPlugin(Star):
         sub = head.strip().lower()
         rest = rest.strip()
 
-        # ---- 开关 ----
+        # ---- 总开关 / 单行开关 ----
+        # `开` / `关` 后面带了词就是**这一行**的开关（1.9.9），空着才是总开关。
+        # 「关掉一行」比「删掉一行」常用得多：误触发、活动结束了、暂时不想回，
+        # 都该是一条可逆的操作，而不是把辛苦写好的回答删了再重敲一遍。
         if sub in ("开", "开启", "打开", "on", "enable", "启用"):
+            if rest:
+                yield event.plain_result(await _switch_rows(rest, True))
+                return
             why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_paused", False)
             if why:
                 yield event.plain_result(f"❌ {why}")
                 return
+            n_on = sum(1 for it in items if keyword_lib.is_enabled(it.get("enabled")))
             yield event.plain_result(
-                "✅ 已开启关键词回复" + (f"（{len(items)} 行生效）" if items else "，但表里还没有关键词")
+                "✅ 已开启关键词回复"
+                + (f"（{n_on} 行启用中）" if items else "，但表里还没有关键词")
             )
             return
-        if sub in ("关", "关闭", "off", "disable", "停用"):
+        if sub in ("关", "关闭", "off", "disable", "停用", "禁用"):
+            if rest:
+                yield event.plain_result(await _switch_rows(rest, False))
+                return
             why = await asyncio.to_thread(self._set_cfg_value, "keyword_reply_paused", True)
             if why:
                 yield event.plain_result(f"❌ {why}")
@@ -5022,6 +5242,12 @@ class ContestDailyPlugin(Star):
             lines = ["📄 最近 10 次模型调用（记录保留 7 天）"]
             for r in recs:
                 idx = r.get("index")
+                # 记录里有整表行号就优先用它（1.9.9 起）：禁用行会让下标不等于行号
+                no = r.get("no")
+                try:
+                    no = int(no) if no is not None else (int(idx) + 1 if idx is not None else 0)
+                except (TypeError, ValueError):
+                    no = int(idx) + 1 if idx is not None else 0
                 src = str(r.get("src") or "")
                 is_review = src in ("review", "test_review")
                 tag = "面板复核" if src == "test_review" else ("复核" if is_review else "兜底")
@@ -5029,7 +5255,7 @@ class ContestDailyPlugin(Star):
                     outcome = "失败：" + (r.get("reason") or "未知原因")
                 elif is_review:
                     keep = r.get("keep")
-                    where = f"第 {int(idx) + 1} 行" if idx is not None else ""
+                    where = f"第 {no} 行" if no else ""
                     if keep is True:
                         outcome = f"通过{where}"
                     elif keep is False:
@@ -5039,7 +5265,7 @@ class ContestDailyPlugin(Star):
                 elif idx is None:
                     outcome = "未命中"
                 else:
-                    outcome = f"命中第 {int(idx) + 1} 行"
+                    outcome = f"命中第 {no or int(idx) + 1} 行"
                 text = " ".join(str(r.get("text") or "").split())[:24]
                 lines.append(
                     f"· {kwlog_lib.fmt_ts(r.get('ts'))}　[{tag}] {outcome}"
@@ -5055,12 +5281,14 @@ class ContestDailyPlugin(Star):
             info = keyword_lib.inspect(self._cfg("keyword_replies", []))
             st = dict(self._kw_stats)
             unusable = len(info.get("problems") or [])
+            off = list(info.get("disabled") or [])
             lines = [
                 "🩺 关键词回复 · 诊断",
                 "",
                 f"· 状态：{_state()}",
                 f"· 表：共 {info.get('total', 0)} 行，可用 {len(info.get('usable') or [])} 行"
-                + (f"，另有 {unusable} 行不完整" if unusable else ""),
+                + (f"，另有 {unusable} 行不完整" if unusable else "")
+                + (f"，{len(off)} 行已禁用" if off else ""),
                 f"· 冷却：{self._keyword_cooldown()} 秒",
                 f"· 分词门槛：{_gate()}",
                 f"· 语义兜底：{_llm()}",
@@ -5146,7 +5374,7 @@ class ContestDailyPlugin(Star):
             if not kws:
                 yield event.plain_result("❌ 关键词是空的 —— 等号左边写词，如：/关键词 加 牛客 = 回答")
                 return
-            items2 = items + [{"keywords": ",".join(kws), "reply": right, "mode": mode}]
+            items2 = items + [{"keywords": ",".join(kws), "reply": right, "mode": mode, "enabled": True}]
             new_rows, err = keyword_lib.validate(items2)
             if err:
                 yield event.plain_result(f"❌ {err}")
@@ -5197,6 +5425,12 @@ class ContestDailyPlugin(Star):
             logger.info(f"[contest_daily] 指令修改关键词行 {i + 1}：{_safe_sid(event)}")
             yield event.plain_result(
                 f"✅ 已更新第 {i + 1} 行【{items2[i]['keywords']}】的回答：\n    → {_brief(reply, 60)}"
+                + (
+                    ""
+                    if keyword_lib.is_enabled(items2[i].get("enabled"))
+                    else "\n    这一行现在是禁用状态，要生效请发：/关键词 开 "
+                    + (keyword_lib.split_keywords(items2[i]["keywords"]) or ["词"])[0]
+                )
             )
             return
 
@@ -5299,17 +5533,29 @@ class ContestDailyPlugin(Star):
                 return
             hit = keyword_lib.match(rest, rows, gate=self._keyword_word_gate())
             if not hit:
-                yield event.plain_result(f"🔍 这句话不会命中任何一行：{rest}")
+                ghost = keyword_lib.match_disabled(
+                    rest, self._keyword_all_rows(), gate=self._keyword_word_gate()
+                )
+                if ghost:
+                    yield event.plain_result(
+                        f"🔍 不会命中启用的行；第 {self._row_no(ghost[1], ghost[0])} 行"
+                        f"【{ghost[1].get('keywords')}】本来会命中，但它被禁用了。\n"
+                        f"    要恢复：/关键词 开 {(keyword_lib.split_keywords(ghost[1].get('keywords')) or ['词'])[0]}"
+                    )
+                else:
+                    yield event.plain_result(f"🔍 这句话不会命中任何一行：{rest}")
                 return
             i, row = hit
             yield event.plain_result(
-                f"🔍 会命中第 {i + 1} 行【{row.get('keywords')}】\n"
+                f"🔍 会命中第 {self._row_no(row, i)} 行【{row.get('keywords')}】\n"
                 f"    实际回复：\n{row.get('reply')}"
                 + ("" if self._keyword_enabled() else "\n\n⚠️ 总开关是关的，群里不会真的回。")
             )
             return
 
-        yield event.plain_result(f"❓ 不认识「{head}」。支持：加 / 改 / 删 / 查 / 试 / 模式 / 开 / 关 / 清空 / 帮助")
+        yield event.plain_result(
+            f"❓ 不认识「{head}」。支持：加 / 改 / 删 / 查 / 试 / 模式 / 开 / 关 / 清空 / 帮助"
+        )
 
     @filter.command("名言", alias={"金句", "每日一句", "quote"})
     async def cmd_quote(
