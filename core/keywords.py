@@ -53,7 +53,7 @@
 
     这道门槛可以关（配置项 `keyword_word_gate`），关掉即退回纯子串匹配。
 
-每行一个开关（1.9.9）
+每行一个开关（2.0.1）
     用户 2026-12-02 的原话：「为关键词回复的每一条写一个开关，表示启用或禁用该项，
     这样比删除更方便。」
 
@@ -111,7 +111,7 @@ def is_any_word(raw) -> bool:
     return str(raw or "").strip().lower() in _ANY_WORDS
 
 
-# 行开关「关」的各种写法（1.9.9）。配置页的表格编辑器里这一格是文本框，
+# 行开关「关」的各种写法（2.0.1）。配置页的表格编辑器里这一格是文本框，
 # 用户可能填 false / 0 / 否 / 禁用 中的任何一种；面板写的是真正的布尔。
 _FALSE_WORDS = {"false", "0", "no", "off", "n", "否", "关", "关闭", "禁用", "停用", "不启用"}
 
@@ -237,7 +237,7 @@ def _row_of(item) -> tuple[list[str], str, str, bool]:
         )
         reply = _clean_reply(item.get("reply") if item.get("reply") is not None else item.get("answer"))
         mode = norm_mode(item.get("mode") if item.get("mode") is not None else item.get("relation"))
-        # 开关（1.9.9）：没有这个字段 = 启用，升级不会把用户已有的行一口气关掉
+        # 开关（2.0.1）：没有这个字段 = 启用，升级不会把用户已有的行一口气关掉
         on = is_enabled(item.get("enabled") if "enabled" in item else True)
         return kws, reply, mode, on
     # 纯字符串行：“词1,词2=回答” / 没有 `=` 就当整行都是关键词
@@ -302,7 +302,7 @@ def validate(items) -> tuple[list | None, str]:
       * 关键词或回答超长；
       * **关键词重复**（跨行、跨行内，归一化后比较）—— 用户要求的硬约束。
 
-    查重只在**启用的行之间**做（1.9.9）：禁用行不参与匹配，两个都关着的行撞词没有影响；
+    查重只在**启用的行之间**做（2.0.1）：禁用行不参与匹配，两个都关着的行撞词没有影响；
     但一行启用、一行禁用时撞词也放过 —— 等用户真去启用那一行时由 `set_enabled()`
     当场拒绝，比在这里逼他先处理一行看不见的冲突更合理。
 
@@ -353,7 +353,7 @@ def validate(items) -> tuple[list | None, str]:
                 "reply": reply,
                 # 与/或：一行一个模式；只有「与」才值得写进配置，但显式写出来更自解释
                 "mode": mode,
-                # 行开关（1.9.9）：显式写出来，配置页手改时看得见（缺省也算启用）
+                # 行开关（2.0.1）：显式写出来，配置页手改时看得见（缺省也算启用）
                 "enabled": on,
             }
         )
@@ -541,7 +541,7 @@ def inspect(raw) -> dict:
     但用户排查时就变成了「我明明填了，怎么不回」。所以启动日志和 `/关键词 诊断`
     都要能把「第几行少了什么」说出来。
 
-    1.9.9 起多一类：**被禁用**的行。它不是坏行，但同样「填了却不回」，
+    2.0.1 起多一类：**被禁用**的行。它不是坏行，但同样「填了却不回」，
     诊断里必须点名，否则用户会以为是自己词写错了。
     """
     usable: list[dict] = []

@@ -1163,7 +1163,7 @@ class ContestDailyPlugin(Star):
         """运行用的行（已清洗、缺回答的坏行已丢、**被禁用的行已跳过**）。
 
         禁用的行在这里就消失，所以规则匹配、语义兜底、命中复核三条路都看不到它 ——
-        关掉就是真的关掉，连一次模型调用都不会为它发生（1.9.9）。
+        关掉就是真的关掉，连一次模型调用都不会为它发生（2.0.1）。
         编辑要连禁用的行一起看，用 `_keyword_all_rows()`。
         """
         try:
@@ -1361,7 +1361,7 @@ class ContestDailyPlugin(Star):
                 "umo": str(umo or "")[:80],
                 "rows": int(res.get("rows") or 0),
                 "index": res.get("index"),
-                # 整表行号（1.9.9）：记录里带着它，「/关键词 记录」才能在
+                # 整表行号（2.0.1）：记录里带着它，「/关键词 记录」才能在
                 # 有行被禁用的情况下仍然报对行号
                 "no": res.get("no"),
                 "ms": int(res.get("ms") or 0),
@@ -1478,7 +1478,7 @@ class ContestDailyPlugin(Star):
             return None
 
         st["llmCalls"] += 1
-        # 记录里带上整表行号（1.9.9）：有行被禁用时，下标不再等于用户看到的行号
+        # 记录里带上整表行号（2.0.1）：有行被禁用时，下标不再等于用户看到的行号
         try:
             if res.get("index") is not None:
                 _i = int(res["index"])
@@ -1714,7 +1714,7 @@ class ContestDailyPlugin(Star):
             "llmLog": self._kw_log_summary(),
             "items": items,
             "rows": len(rows),
-            # 行开关（1.9.9）：面板要能说「3 行启用 / 2 行已禁用」，
+            # 行开关（2.0.1）：面板要能说「3 行启用 / 2 行已禁用」，
             # 而不是让用户对着一行行数字猜哪几行是关着的
             "enabledRows": len(rows),
             "disabledRows": len(off),
@@ -2445,7 +2445,7 @@ class ContestDailyPlugin(Star):
         ## 触发条件（宁可少回，也不乱回）
 
         ① 没被暂停（`keyword_reply_paused`，默认 false = 正常回复），且表里至少有一行**可用**
-           （有词有回答、而且**没被禁用** —— 每行一个开关，见 1.9.9）；
+           （有词有回答、而且**没被禁用** —— 每行一个开关，见 2.0.1）；
         ② **只认群消息** —— 用户要的是「群内出现关键词时回复」，私聊一律不参与；
         ③ 不是指令：带唤醒前缀（默认 `/`）的消息直接跳过，否则 `/日报` 可能顺手触发一堆词；
            已经被前面处理器发过言 / 停掉的也跳过；
@@ -2483,7 +2483,7 @@ class ContestDailyPlugin(Star):
             rows = self._keyword_rows()
             if not rows:
                 # 表里可能「有行但全被关掉了」——那和「表是空的」是两回事，
-                # 必须分开说，否则用户会去检查自己明明填好的关键词（1.9.9）。
+                # 必须分开说，否则用户会去检查自己明明填好的关键词（2.0.1）。
                 off = len(self._keyword_all_rows())
                 if off:
                     st["lastSkip"] = f"表里 {off} 行全部被禁用"
@@ -2726,7 +2726,7 @@ class ContestDailyPlugin(Star):
 
             if not usable:
                 if off:
-                    # 「有行但全被关掉」和「表是空的」是两回事，日志里必须分开（1.9.9）
+                    # 「有行但全被关掉」和「表是空的」是两回事，日志里必须分开（2.0.1）
                     logger.warning(
                         f"[contest_daily] 关键词回复已开启，但 {len(off)} 行**全部被禁用**"
                         f"（第 {'、'.join(str(i) for i in off[:8])} 行），收到消息也不会回。"
@@ -3754,7 +3754,7 @@ class ContestDailyPlugin(Star):
             except Exception as e:  # noqa: BLE001
                 return _jresp({"ok": False, "message": f"匹配失败：{type(e).__name__}: {e}", "keywords": panel})
             if not hit:
-                # 关掉的行如果本来会命中，要说出来 —— 否则用户会以为是词写错了（1.9.9）
+                # 关掉的行如果本来会命中，要说出来 —— 否则用户会以为是词写错了（2.0.1）
                 ghost = None
                 try:
                     ghost = keyword_lib.match_disabled(
@@ -3791,7 +3791,7 @@ class ContestDailyPlugin(Star):
                 }
             )
 
-        # ---- 行开关（1.9.9）----
+        # ---- 行开关（2.0.1）----
         # 用户 2026-12-02：「为关键词回复的每一条写一个开关，表示启用或禁用该项
         # 这样比删除更方便。」所以这个动作**只改一个字段**，不整表重写、不顺手清理，
         # 而且**即时落盘** —— 关掉一行是「立刻别再回这句」，如果还要再点一次保存，
@@ -5080,7 +5080,7 @@ class ContestDailyPlugin(Star):
 
         raw = _greedy(arg).strip()
         rows = self._keyword_rows()
-        # 指令要能看见**被禁用**的行：否则「关掉的行」就再也打不开了（1.9.9）
+        # 指令要能看见**被禁用**的行：否则「关掉的行」就再也打不开了（2.0.1）
         items = [
             {
                 "keywords": r.get("keywords") or "",
@@ -5092,7 +5092,7 @@ class ContestDailyPlugin(Star):
         ]
 
         async def _switch_rows(needle: str, want: bool) -> str:
-            """按关键词开/关一行（1.9.9）。只改一个字段，其它行原样保留。"""
+            """按关键词开/关一行（2.0.1）。只改一个字段，其它行原样保留。"""
             try:
                 new_items, err, row = await asyncio.to_thread(
                     keyword_lib.set_enabled, self._cfg("keyword_replies", []), needle, want
@@ -5201,7 +5201,7 @@ class ContestDailyPlugin(Star):
         rest = rest.strip()
 
         # ---- 总开关 / 单行开关 ----
-        # `开` / `关` 后面带了词就是**这一行**的开关（1.9.9），空着才是总开关。
+        # `开` / `关` 后面带了词就是**这一行**的开关（2.0.1），空着才是总开关。
         # 「关掉一行」比「删掉一行」常用得多：误触发、活动结束了、暂时不想回，
         # 都该是一条可逆的操作，而不是把辛苦写好的回答删了再重敲一遍。
         if sub in ("开", "开启", "打开", "on", "enable", "启用"):
@@ -5242,7 +5242,7 @@ class ContestDailyPlugin(Star):
             lines = ["📄 最近 10 次模型调用（记录保留 7 天）"]
             for r in recs:
                 idx = r.get("index")
-                # 记录里有整表行号就优先用它（1.9.9 起）：禁用行会让下标不等于行号
+                # 记录里有整表行号就优先用它（2.0.1 起）：禁用行会让下标不等于行号
                 no = r.get("no")
                 try:
                     no = int(no) if no is not None else (int(idx) + 1 if idx is not None else 0)

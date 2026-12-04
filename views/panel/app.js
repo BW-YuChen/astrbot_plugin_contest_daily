@@ -822,7 +822,7 @@ function kwSplit(raw) {
 
 /** `{归一化词: [行下标…]}`，只返回重复的。
  *
- * 只统计**启用**的行（1.9.9）：关掉的行不参与匹配，它和别的行撞词不会造成
+ * 只统计**启用**的行（2.0.1）：关掉的行不参与匹配，它和别的行撞词不会造成
  * 「不知道该回哪句」，标红只会让人白紧张。
  */
 function kwDupMap(rows) {
@@ -871,7 +871,7 @@ function kwRowNode(row, i, dupMap) {
   wrap.dataset.i = String(i);
   if (row.enabled === false) wrap.classList.add("kw-off");
 
-  // 行开关（1.9.9）：关掉 = 这一行不参与回复，但**不删数据** ——
+  // 行开关（2.0.1）：关掉 = 这一行不参与回复，但**不删数据** ——
   // 用户原话「这样比删除更方便」。点一下即时保存，不跟「保存」按钮绑在一起：
   // 关掉一行是「立刻别再回这句」，中间留一段没保存的空窗没意义。
   const toggle = el("label", "kw-toggle");
@@ -949,7 +949,7 @@ function kwRowNode(row, i, dupMap) {
   return wrap;
 }
 
-/** 开/关一行（1.9.9）。改草稿 → 立刻重渲染 → **立即保存**。
+/** 开/关一行（2.0.1）。改草稿 → 立刻重渲染 → **立即保存**。
  *
  * 为什么不跟「保存」按钮走：关掉一行是「马上别再回这句」的动作。
  * 让人再点一次保存，中间那段时间群里照样会收到不该发的回复 ——
@@ -1468,7 +1468,7 @@ function applyKeywords(data, onlyHeader) {
       keywords: String((it && it.keywords) || ""),
       reply: String((it && it.reply) || ""),
       mode: it && it.mode === "all" ? "all" : "any",
-      // 行开关（1.9.9）：老服务端没有这个字段时按「启用」显示，别把整表画成灰的
+      // 行开关（2.0.1）：老服务端没有这个字段时按「启用」显示，别把整表画成灰的
       enabled: !it || it.enabled !== false,
       no: Number((it && it.no) || 0) || 0,
       duplicated: (it && it.duplicated) || [],
