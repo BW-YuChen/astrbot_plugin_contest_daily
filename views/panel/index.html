@@ -363,7 +363,7 @@
         width: 16px;
       }
 
-      input.kw-keywords, input.kw-reply {
+      input.kw-keywords, textarea.kw-reply {
         font: inherit;
         font-size: 13px;
         padding: 5px 8px;
@@ -372,6 +372,19 @@
         background: var(--field);
         color: var(--text);
         min-width: 0;
+      }
+
+      /* 回答框是多行 textarea（2.0.2）：回车换行，发到群里原样分行。
+         高度由 js 按内容撑（autoGrowKwReply），这里给上下限与保底行高。 */
+      textarea.kw-reply {
+        flex: 2 1 300px;
+        min-height: 32px;
+        max-height: 240px;
+        line-height: 1.5;
+        resize: vertical;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        box-sizing: border-box;
       }
 
       select.kw-mode {
@@ -390,8 +403,7 @@
       select.kw-mode:focus { outline: 1px solid var(--primary); }
 
       input.kw-keywords { flex: 1 1 200px; }
-      input.kw-reply { flex: 2 1 300px; }
-      input.kw-keywords:focus, input.kw-reply:focus { outline: 1px solid var(--primary); }
+      input.kw-keywords:focus, textarea.kw-reply:focus { outline: 1px solid var(--primary); }
       /* 重复的关键词当场标红：不用等服务端拒绝才知道 */
       input.kw-keywords.dup { border-color: var(--bad-fg); outline: 1px solid var(--bad-fg); }
 
@@ -399,7 +411,7 @@
          开关本身仍然可点、可读 —— 否则用户会以为它坏了。 */
       .kw-row.kw-off { opacity: 0.55; }
       .kw-row.kw-off input.kw-keywords,
-      .kw-row.kw-off input.kw-reply { text-decoration: line-through; }
+      .kw-row.kw-off textarea.kw-reply { text-decoration: line-through; }
       .kw-row.kw-off:hover { opacity: 0.75; }
 
       .kw-toggle {
@@ -581,7 +593,8 @@
       <div class="hint">
         一行 = 若干<b>关键词</b> + 一个回答（它们共用一个回答）；同一个关键词不能出现在两行。<br />
         逻辑关系：<b>或</b>（默认）= 任一个出现就回；<b>与</b> = 所有词<b>都</b>出现才回
-        （如「新生赛 <b>与</b> 地点 → 在 101 教室」）。回答支持 emoji 😀🎉，原样发出。<br />
+        （如「新生赛 <b>与</b> 地点 → 在 101 教室」）。回答<b>支持多行</b>（回车换行，发到群里按原样分行显示）
+        与 emoji 😀🎉，原样发出；框会跟着内容自动长高。<br />
         每行最左边的<b>开关</b>决定这一行参不参与回复：关掉 = 暂时不回，随时能再打开，
         比删掉省事（<b>点开关即时生效</b>，文字改动才要点保存）。<br />
         ⚠️ 前提：机器人要能收到群里的<b>普通消息</b>（QQ 官方需在开放平台申请「群聊消息」权限）。<br />

@@ -922,13 +922,17 @@ function kwRowNode(row, i, dupMap) {
   });
   wrap.appendChild(kws);
 
-  const reply = el("input", "kw-reply");
-  reply.type = "text";
+  // 回答框是多行 textarea（2.0.2）：用户要「多行输出，条理清晰」——
+  // 以前是单行 input，回车没处使、粘贴多行还会被压成一行，分点内容根本写不进去。
+  // 回车换行，高度随内容自动长（最多 240px，再多内部滚动）。
+  const reply = el("textarea", "kw-reply");
+  reply.rows = 1;
   reply.maxLength = state.keywords.maxReplyLen || 500;
-  reply.placeholder = "命中后回复这句话";
+  reply.placeholder = "命中后回复的内容（回车换行，发到群里按原样分行显示）";
   reply.value = row.reply || "";
   reply.addEventListener("input", () => {
     state.kwDraft[i].reply = reply.value;
+    autoGrowKwReply(reply);
     refreshKeywordRows();
     updateKeywordDirty();
   });
@@ -945,8 +949,22 @@ function kwRowNode(row, i, dupMap) {
   });
   wrap.appendChild(del);
 
-  kwNodes[i] = { input: kws, tag, wrap };
+  kwNodes[i] = { input: kws, tag, wrap, reply };
   return wrap;
+}
+
+/** 多行回答框按内容长高（2.0.2）。
+ *
+ * 先置 auto 再读 scrollHeight —— 不这样写，删行时高度只增不减。
+ * scrollHeight 为 0（jsdom 没有布局 / 尚未挂到文档）时什么都不做：
+ * 别把高度写成 0，那样真浏览器里的框会塌成一条线。
+ */
+function autoGrowKwReply(t) {
+  if (!t || !t.style) return;
+  const max = 240;
+  t.style.height = "auto";
+  const h = t.scrollHeight;
+  if (h) t.style.height = Math.min(Math.max(h, 32), max) + "px";
 }
 
 /** 开/关一行（2.0.1）。改草稿 → 立刻重渲染 → **立即保存**。
@@ -999,7 +1017,10 @@ function refreshKeywordRow(i, input, tag, wrap) {
     tag.textContent = "没填回答";
   } else {
     tag.className = "tag sent";
-    tag.textContent = words.length > 1 ? `${words.length} 个词` : "1 个词";
+    // 多行回答（2.0.2）：多行时把行数标出来，一眼看出「这条在群里会分几行」
+    const nLines = String(row.reply || "").replace(/\r\n?/g, "\n").split("\n").length;
+    tag.textContent =
+      (words.length > 1 ? `${words.length} 个词` : "1 个词") + (nLines > 1 ? ` · ${nLines} 行` : "");
   }
 }
 
@@ -1029,6 +1050,8 @@ function renderKeywords() {
     draft.forEach((row, i) => els.keywords.appendChild(kwRowNode(row, i, dupMap)));
   }
   if (els.btnKwAdd) els.btnKwAdd.disabled = draft.length >= (state.keywords.maxRows || 50);
+  // 回答框按已有内容长高（2.0.2）：必须在挂进文档之后量 scrollHeight 才准
+  kwNodes.forEach((node) => node && autoGrowKwReply(node.reply));
   refreshKeywordRows(); // 首次渲染就把徽章 / 标红算出来
   updateKwHint();
   updateKeywordDirty();
