@@ -865,6 +865,8 @@ function updateKeywordDirty() {
 
 /** 每行的输入框与徽章（重建列表时同步刷新；编辑时也靠它只更新徽章、不重建 DOM） */
 let kwNodes = [];
+/** 拖动排序（2.0.3）：正在拖的是第几行；-1 = 没在拖。 */
+let kwDragFrom = -1;
 
 function kwRowNode(row, i, dupMap) {
   const wrap = el("div", "kw-row");
@@ -889,6 +891,50 @@ function kwRowNode(row, i, dupMap) {
   wrap.appendChild(toggle);
 
   wrap.appendChild(el("span", "nidx", String(i + 1)));
+
+  // 拖动排序（2.0.3）：行顺序 = 优先级 —— 越靠前的行越先命中（多行同时命中只回最靠前那行）。
+  // 只有手柄 draggable：整行可拖的话，在输入框里选字 / 点按钮都会变成拖行，没法正常编辑。
+  const handle = el("span", "kw-handle", "⋮⋮");
+  handle.draggable = true;
+  handle.setAttribute("draggable", "true"); // 有的环境不反射 draggable 属性，两个都写
+  handle.title = "按住拖动调整顺序（越靠前优先级越高）";
+  handle.setAttribute("aria-label", `拖动第 ${i + 1} 行调整顺序`);
+  handle.addEventListener("dragstart", (e) => {
+    kwDragFrom = i;
+    wrap.classList.add("kw-dragging");
+    if (e.dataTransfer) {
+      try {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(i));
+      } catch (_e) {
+        /* 某些环境 dataTransfer 只读 —— 真正的下标用 kwDragFrom，不靠它 */
+      }
+    }
+  });
+  handle.addEventListener("dragend", () => {
+    kwDragFrom = -1;
+    clearKwDropMarks();
+  });
+  wrap.appendChild(handle);
+
+  wrap.addEventListener("dragover", (e) => {
+    if (kwDragFrom < 0 || kwDragFrom === i) return;
+    if (e.preventDefault) e.preventDefault();
+    if (e.dataTransfer) {
+      try {
+        e.dataTransfer.dropEffect = "move";
+      } catch (_e) { /* 同上 */ }
+    }
+    wrap.classList.add("kw-drop");
+  });
+  wrap.addEventListener("dragleave", () => wrap.classList.remove("kw-drop"));
+  wrap.addEventListener("drop", (e) => {
+    if (e.preventDefault) e.preventDefault();
+    wrap.classList.remove("kw-drop");
+    const from = kwDragFrom;
+    if (from < 0 || from === i) return;
+    moveKeywordRow(from, i);
+  });
 
   // 逻辑关系：与 = 所有词都出现才回；或 = 任一出现就回（默认，兼容老配置）
   const mode = el("select", "kw-mode");
@@ -965,6 +1011,29 @@ function autoGrowKwReply(t) {
   t.style.height = "auto";
   const h = t.scrollHeight;
   if (h) t.style.height = Math.min(Math.max(h, 32), max) + "px";
+}
+
+/** 清掉拖动高亮（松手 / 放下时都走这里）。 */
+function clearKwDropMarks() {
+  if (!els.keywords || !els.keywords.querySelectorAll) return;
+  Array.prototype.forEach.call(els.keywords.querySelectorAll(".kw-row"), (r) => {
+    r.classList.remove("kw-drop", "kw-dragging");
+  });
+}
+
+/** 把第 from 行挪到第 to 行的位置（2.0.3）。顺序就是优先级：越靠前越先命中。
+ *
+ * 和「加一行 / 删除」一样只改草稿，不即时落盘 —— 拖错还能再拖回来。
+ * 面板会亮起「有未保存的修改」，点「保存」才写进配置（点「撤销修改」全部还原）。
+ */
+function moveKeywordRow(from, to) {
+  const draft = state.kwDraft || [];
+  if (from === to || from < 0 || to < 0 || from >= draft.length || to >= draft.length) return false;
+  const moved = draft.splice(from, 1)[0];
+  draft.splice(to, 0, moved);
+  kwDragFrom = -1;
+  renderKeywords();
+  return true;
 }
 
 /** 开/关一行（2.0.1）。改草稿 → 立刻重渲染 → **立即保存**。

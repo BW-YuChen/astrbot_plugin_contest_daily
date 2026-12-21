@@ -363,6 +363,26 @@
         width: 16px;
       }
 
+      /* 拖动排序手柄（2.0.3）：顺序 = 优先级。只认手柄拖，输入框里选字不会误触发 */
+      .kw-handle {
+        flex: none;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1;
+        letter-spacing: -1px;
+        padding: 3px 2px;
+        cursor: grab;
+        user-select: none;
+      }
+      .kw-handle:hover { color: var(--text); }
+      .kw-handle:active { cursor: grabbing; }
+      .kw-row.kw-dragging { opacity: 0.4; }
+      .kw-row.kw-drop {
+        outline: 2px dashed var(--primary);
+        outline-offset: 2px;
+        border-radius: 6px;
+      }
+
       input.kw-keywords, textarea.kw-reply {
         font: inherit;
         font-size: 13px;
@@ -597,6 +617,8 @@
         与 emoji 😀🎉，原样发出；框会跟着内容自动长高。<br />
         每行最左边的<b>开关</b>决定这一行参不参与回复：关掉 = 暂时不回，随时能再打开，
         比删掉省事（<b>点开关即时生效</b>，文字改动才要点保存）。<br />
+        <b>越靠前的行优先级越高</b>：多行同时命中只回最靠前那行 —— 按住每行序号旁的
+        <b>⋮⋮</b> 拖动即可调整顺序（松手后点「保存」生效）。<br />
         ⚠️ 前提：机器人要能收到群里的<b>普通消息</b>（QQ 官方需在开放平台申请「群聊消息」权限）。<br />
         群里也能改：<code>/关键词 加 词 = 回答</code>、<code>/关键词 关 词</code>；
         不清楚为什么不回就发 <code>/关键词 诊断</code>。
